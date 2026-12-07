@@ -1,0 +1,146 @@
+# strapi-plugin-paymos
+
+Official [Paymos](https://paymos.io) custodial crypto payment gateway plugin for **Strapi v5**.
+
+Accept **4 stablecoins** (`USDT`, `USDC`, `USD1`, `DAI`) and **1 gold-backed asset** (`XAUT`) across **13 mainnet networks** for deposits (`TRC20`, `ERC20`, `BEP20`, `POLYGON`, `ARBITRUM`, `OPTIMISM`, `BASE`, `TON`, `AVAX`, `SOL`, `NEAR`, `PLASMA`, `SUI`) and **11 networks** for withdrawals (`NEAR` and `SUI` are deposit-only). All settled payments credit a unified merchant balance per asset kept separately in the Paymos double-entry ledger, with no rolling reserves, no forced conversion, a standard 1.0% processing fee, and 0% Paymos withdrawal commission.
+
+- Website: [paymos.io](https://paymos.io)
+- Documentation: [paymos.io/docs/overview](https://paymos.io/docs/overview)
+- Server SDK Docs: [paymos.io/docs/server-sdks](https://paymos.io/docs/server-sdks)
+
+## Features
+
+- **Zero external runtime dependencies** — uses native Node.js `node:crypto` and `fetch`.
+- **Single API base URL** — `https://api.paymos.io` serves both Sandbox (`pk_test_*`) and Production (`pk_live_*`) environments.
+- **Canonical HMAC-SHA256 request signing** — signs every request with `X-Request-Timestamp` and `Authorization: HMAC-SHA256 {api_key}:{signature}`.
+- **Strict webhook verification** — verifies `X-Webhook-Signature` (`t={unix},v1={hex}`) against Strapi's raw unparsed body (`Symbol.for('unparsedBody')`) with `crypto.timingSafeEqual`, dual-`v1` secret rotation, and a 300-second replay window.
+- **Strapi v5 service & Content API routes** — create invoices, inspect invoice status, cancel invoices, issue server-calculated full or overpayment refunds, and process verified webhooks.
+
+## Requirements
+
+- Strapi `^5.0.0`
+- Node.js `>=20.0.0`
+
+## Installation
+
+```bash
+npm install strapi-plugin-paymos
+```
+
+## Configuration
+
+### 1. Environment Variables
+
+Set your Paymos Payment API credentials in `.env`:
+
+```env
+# Use pk_test_* for Sandbox or pk_live_* for Production
+PAYMOS_API_KEY=pk_live_...
+PAYMOS_API_SECRET=...
+PAYMOS_PROJECT_ID=prj_...
+PAYMOS_WEBHOOK_SECRET=whsec_...
+# Optional (defaults to https://api.paymos.io for both Sandbox and Production)
+PAYMOS_BASE_URL=https://api.paymos.io
+```
+
+### 2. Enable Raw Body Parsing for Webhooks (`config/middlewares.ts`)
+
+Paymos webhook signatures are computed over the exact raw request bytes. Enable `includeUnparsed: true` on `strapi::body` in `config/middlewares.ts`:
+
+```ts
+export default [
+  "strapi::logger",
+  "strapi::errors",
+  "strapi::security",
+  "strapi::cors",
+  "strapi::poweredBy",
+  "strapi::query",
+  {
+    name: "strapi::body",
+    config: {
+      includeUnparsed: true,
+    },
+  },
+  "strapi::session",
+  "strapi::favicon",
+  "strapi::public",
+];
+```
+
+### 3. Plugin Configuration (`config/plugins.ts`)
+
+```ts
+export default ({ env }) => ({
+  paymos: {
+    enabled: true,
+    config: {
+      apiKey: env("PAYMOS_API_KEY", ""),
+      apiSecret: env("PAYMOS_API_SECRET", ""),
+      projectId: env("PAYMOS_PROJECT_ID", ""),
+      webhookSecret: env("PAYMOS_WEBHOOK_SECRET", ""),
+      baseUrl: env("PAYMOS_BASE_URL", "https://api.paymos.io"),
+      webhookToleranceSeconds: 300,
+      async onWebhookEvent(event, { strapi }) {
+        if (event.event_type === "invoice.paid" || event.event_type === "invoice.paid_over") {
+          strapi.log.info(`Order paid for invoice ${String(event.data.invoice_id)}`);
+          // Update your Strapi order content type here
+        }
+      },
+    },
+  },
+});
+```
+
+## Content API Endpoints
+
+Strapi mounts this plugin's Content API routes under `/api/paymos`:
+
+| Method | Path | Auth | Description |
+| --- | --- | --- | --- |
+| `POST` | `/api/paymos/invoices` | Required (Strapi Content API auth) | Create a hosted Paymos invoice (`amount`, `currency`, optional `externalOrderId`, `projectId`, `network`, `products`). |
+| `GET` | `/api/paymos/invoices/:id` | Required (Strapi Content API auth) | Retrieve live invoice status and payment details from Paymos. |
+| `POST` | `/api/paymos/webhook` | Public (`auth: false`, HMAC verified) | Receive and strictly verify Paymos webhooks using `X-Webhook-Signature` and `Symbol.for('unparsedBody')`. |
+
+Configure permissions for `createInvoice` and `getInvoice` in Strapi's Users & Permissions roles or API Token scopes. Do **not** disable authentication on invoice endpoints in production.
+
+## Programmatic Service Usage
+
+Access the Paymos service from any Strapi controller, service, or lifecycle hook:
+
+```ts
+const paymos = strapi.plugin("paymos").service("paymos");
+
+// Create an invoice
+const invoice = await paymos.createInvoice({
+  amount: "49.00",
+  currency: "USD",
+  externalOrderId: "order-1001",
+});
+
+// Fetch an invoice
+const current = await paymos.getInvoice(invoice.invoice_id);
+
+// Cancel an unpaid invoice
+await paymos.cancelInvoice(invoice.invoice_id, "customer_cancelled");
+
+// Create a server-calculated refund ("full" or "overpayment")
+const refund = await paymos.createRefund({
+  invoiceId: invoice.invoice_id,
+  mode: "full",
+  externalOrderId: "refund-1001",
+});
+
+// Verify a webhook signature manually
+const event = paymos.verifyWebhook(signatureHeader, rawBody);
+```
+
+## Supported Assets & Networks
+
+- **4 stablecoins:** `USDT`, `USDC`, `USD1`, `DAI`
+- **1 gold-backed asset:** `XAUT`
+- **13 deposit networks:** `TRC20`, `ERC20`, `BEP20`, `POLYGON`, `ARBITRUM`, `OPTIMISM`, `BASE`, `TON`, `AVAX`, `SOL`, `NEAR`, `PLASMA`, `SUI`
+- **11 withdrawal networks:** `TRC20`, `ERC20`, `BEP20`, `POLYGON`, `ARBITRUM`, `OPTIMISM`, `BASE`, `TON`, `AVAX`, `SOL`, `PLASMA` (`NEAR` and `SUI` are deposit-only)
+
+## License
+
+MIT — Copyright (c) 2026 Paymos Labs

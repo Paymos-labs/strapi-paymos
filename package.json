@@ -1,0 +1,73 @@
+{
+  "name": "strapi-plugin-paymos",
+  "version": "1.0.0",
+  "description": "Official Paymos custodial crypto payment gateway plugin for Strapi v5 — accept 4 stablecoins (USDT, USDC, USD1, DAI) and gold-backed XAUT across 13 mainnet networks.",
+  "license": "MIT",
+  "author": "Paymos Labs <support@paymos.io>",
+  "homepage": "https://paymos.io",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Paymos-labs/strapi-paymos.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Paymos-labs/strapi-paymos/issues"
+  },
+  "keywords": [
+    "strapi",
+    "strapi-plugin",
+    "strapi-v5",
+    "paymos",
+    "crypto-payments",
+    "stablecoins",
+    "usdt",
+    "usdc"
+  ],
+  "strapi": {
+    "name": "paymos",
+    "displayName": "Paymos Crypto Payments",
+    "description": "Accept 4 stablecoins (USDT, USDC, USD1, DAI) and gold-backed XAUT across 13 mainnet networks via Paymos.",
+    "kind": "plugin"
+  },
+  "main": "./dist/server/index.js",
+  "types": "./dist/server/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/server/index.d.ts",
+      "require": "./dist/server/index.js",
+      "import": "./dist/server/index.js",
+      "default": "./dist/server/index.js"
+    },
+    "./strapi-server": {
+      "types": "./dist/server/index.d.ts",
+      "require": "./dist/server/index.js",
+      "import": "./dist/server/index.js",
+      "default": "./dist/server/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "prepack": "npm run build && npm test"
+  },
+  "peerDependencies": {
+    "@strapi/strapi": "^5.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.4"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
