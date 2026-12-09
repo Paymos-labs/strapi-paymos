@@ -103,6 +103,22 @@ Strapi mounts this plugin's Content API routes under `/api/paymos`:
 
 Configure permissions for `createInvoice` and `getInvoice` in Strapi's Users & Permissions roles or API Token scopes. Do **not** disable authentication on invoice endpoints in production.
 
+### Error Responses (RFC 9457)
+
+All HTTP error responses from `/api/paymos/*` endpoints return **RFC 9457 Problem Details** with `Content-Type: application/problem+json; charset=utf-8`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`:
+
+```json
+{
+  "type": "https://paymos.io/docs/errors/codes#invalid_signature",
+  "title": "Unauthorized",
+  "status": 401,
+  "detail": "Invalid Paymos webhook signature.",
+  "code": "invalid_signature"
+}
+```
+
+Internal error messages, middleware details, and raw upstream responses are never echoed to HTTP callers; redacted details are recorded through `strapi.log`. On the public `/api/paymos/webhook` endpoint, authentication and server-configuration failures return a uniform `401 invalid_signature` response to avoid exposing configuration state.
+
 ## Programmatic Service Usage
 
 Access the Paymos service from any Strapi controller, service, or lifecycle hook:

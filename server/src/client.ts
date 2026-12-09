@@ -17,7 +17,7 @@ import type {
 export const DEFAULT_PAYMOS_BASE_URL = "https://api.paymos.io";
 export const DEFAULT_WEBHOOK_TOLERANCE_SECONDS = 300;
 export const DEFAULT_TIMEOUT_MS = 30_000;
-export const PLUGIN_VERSION = "1.0.0";
+export const PLUGIN_VERSION = "1.0.1";
 export const PLUGIN_USER_AGENT = `paymos-strapi/${PLUGIN_VERSION}`;
 
 export const SUPPORTED_ASSETS: readonly PaymosAsset[] = [

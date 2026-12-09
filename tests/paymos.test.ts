@@ -2,6 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import plugin, {
   DEFAULT_PAYMOS_BASE_URL,
   DEPOSIT_NETWORKS,
+  PLUGIN_USER_AGENT,
+  PLUGIN_VERSION,
+  PROBLEM_CONTENT_TYPE,
+  PROBLEM_TYPE_BASE,
   PaymosApiError,
   PaymosClient,
   PaymosConfigurationError,
@@ -22,6 +26,7 @@ import plugin, {
   validateConfig,
   verifyWebhook,
   type PaymosPluginConfig,
+  type PaymosProblemResponse,
   type StrapiInstance,
   type StrapiRequestContext,
 } from "../server/src/index";
@@ -98,9 +103,71 @@ function createMockStrapi(overrides: Partial<PaymosPluginConfig> = {}): {
   return { strapi, logs };
 }
 
-function createMockCtx(init: Partial<StrapiRequestContext> = {}): StrapiRequestContext & {
-  getResult: () => { status: number; body: unknown };
-} {
+type MockCtx = StrapiRequestContext & {
+  responseHeaders: Record<string, string | string[]>;
+  legacySpies: {
+    badRequest: ReturnType<typeof vi.fn>;
+    unauthorized: ReturnType<typeof vi.fn>;
+    forbidden: ReturnType<typeof vi.fn>;
+    notFound: ReturnType<typeof vi.fn>;
+    conflict: ReturnType<typeof vi.fn>;
+    tooManyRequests: ReturnType<typeof vi.fn>;
+    internalServerError: ReturnType<typeof vi.fn>;
+    badGateway: ReturnType<typeof vi.fn>;
+  };
+  getResult: () => {
+    status: number;
+    body: unknown;
+    type: string | undefined;
+    headers: Record<string, string | string[]>;
+  };
+};
+
+function createMockCtx(init: Partial<StrapiRequestContext> = {}): MockCtx {
+  const responseHeaders: Record<string, string | string[]> = {};
+  const legacySpies = {
+    badRequest: vi.fn((message?: string, details?: unknown) => {
+      ctx.status = 400;
+      ctx.body = { error: { status: 400, message, details } };
+      return ctx.body;
+    }),
+    unauthorized: vi.fn((message?: string, details?: unknown) => {
+      ctx.status = 401;
+      ctx.body = { error: { status: 401, message, details } };
+      return ctx.body;
+    }),
+    forbidden: vi.fn((message?: string, details?: unknown) => {
+      ctx.status = 403;
+      ctx.body = { error: { status: 403, message, details } };
+      return ctx.body;
+    }),
+    notFound: vi.fn((message?: string, details?: unknown) => {
+      ctx.status = 404;
+      ctx.body = { error: { status: 404, message, details } };
+      return ctx.body;
+    }),
+    conflict: vi.fn((message?: string, details?: unknown) => {
+      ctx.status = 409;
+      ctx.body = { error: { status: 409, message, details } };
+      return ctx.body;
+    }),
+    tooManyRequests: vi.fn((message?: string, details?: unknown) => {
+      ctx.status = 429;
+      ctx.body = { error: { status: 429, message, details } };
+      return ctx.body;
+    }),
+    internalServerError: vi.fn((message?: string, details?: unknown) => {
+      ctx.status = 500;
+      ctx.body = { error: { status: 500, message, details } };
+      return ctx.body;
+    }),
+    badGateway: vi.fn((message?: string, details?: unknown) => {
+      ctx.status = 502;
+      ctx.body = { error: { status: 502, message, details } };
+      return ctx.body;
+    }),
+  };
+
   const ctx: StrapiRequestContext = {
     params: init.params ?? {},
     query: init.query ?? {},
@@ -113,38 +180,75 @@ function createMockCtx(init: Partial<StrapiRequestContext> = {}): StrapiRequestC
     },
     status: 200,
     body: undefined,
+    type: undefined,
+    set(headerName: string, value: string | string[]) {
+      responseHeaders[headerName.toLowerCase()] = value;
+    },
     send(payload: unknown, status?: number) {
       if (status !== undefined) {
         ctx.status = status;
       }
       ctx.body = payload;
+      // Simulate Koa resetting Content-Type to JSON when body is assigned an object.
+      ctx.type = "application/json; charset=utf-8";
+      responseHeaders["content-type"] = "application/json; charset=utf-8";
       return payload;
     },
-    badRequest(message?: string, details?: unknown) {
-      ctx.status = 400;
-      ctx.body = { error: { status: 400, message, details } };
-      return ctx.body;
-    },
-    unauthorized(message?: string, details?: unknown) {
-      ctx.status = 401;
-      ctx.body = { error: { status: 401, message, details } };
-      return ctx.body;
-    },
-    notFound(message?: string, details?: unknown) {
-      ctx.status = 404;
-      ctx.body = { error: { status: 404, message, details } };
-      return ctx.body;
-    },
-    internalServerError(message?: string, details?: unknown) {
-      ctx.status = 500;
-      ctx.body = { error: { status: 500, message, details } };
-      return ctx.body;
-    },
+    badRequest: legacySpies.badRequest,
+    unauthorized: legacySpies.unauthorized,
+    forbidden: legacySpies.forbidden,
+    notFound: legacySpies.notFound,
+    conflict: legacySpies.conflict,
+    tooManyRequests: legacySpies.tooManyRequests,
+    internalServerError: legacySpies.internalServerError,
+    badGateway: legacySpies.badGateway,
   };
 
   return Object.assign(ctx, {
-    getResult: () => ({ status: ctx.status ?? 200, body: ctx.body }),
+    responseHeaders,
+    legacySpies,
+    getResult: () => ({
+      status: ctx.status ?? 200,
+      body: ctx.body,
+      type: ctx.type,
+      headers: { ...responseHeaders },
+    }),
   });
+}
+
+function expectProblemResponse(
+  ctx: MockCtx,
+  expected: { status: number; title: string; code: string; forbiddenCanaries?: string[] },
+): PaymosProblemResponse {
+  const result = ctx.getResult();
+  expect(result.status).toBe(expected.status);
+  expect(result.type).toBe(PROBLEM_CONTENT_TYPE);
+  expect(result.headers["content-type"]).toBe(PROBLEM_CONTENT_TYPE);
+  expect(result.headers["x-content-type-options"]).toBe("nosniff");
+  expect(result.headers["cache-control"]).toBe("no-store");
+
+  for (const spy of Object.values(ctx.legacySpies)) {
+    expect(spy).not.toHaveBeenCalled();
+  }
+
+  const body = result.body as Record<string, unknown>;
+  expect(body).toBeTruthy();
+  expect(typeof body).toBe("object");
+  expect(Object.keys(body).sort()).toEqual(["code", "detail", "status", "title", "type"]);
+  expect("error" in body).toBe(false);
+  expect(body.type).toBe(`${PROBLEM_TYPE_BASE}#${expected.code}`);
+  expect(body.title).toBe(expected.title);
+  expect(body.status).toBe(expected.status);
+  expect(body.code).toBe(expected.code);
+  expect(typeof body.detail).toBe("string");
+  expect((body.detail as string).trim().length).toBeGreaterThan(0);
+
+  const serialized = JSON.stringify(body);
+  for (const canary of expected.forbiddenCanaries ?? []) {
+    expect(serialized).not.toContain(canary);
+  }
+
+  return body as unknown as PaymosProblemResponse;
 }
 
 describe("Paymos canonical conformance vectors (contract.json)", () => {
@@ -292,6 +396,8 @@ describe("Paymos canonical conformance vectors (contract.json)", () => {
 
 describe("PaymosClient HTTP requests", () => {
   it("exposes accurate product constants (5 assets, 13 deposit networks, 11 withdrawal networks)", () => {
+    expect(PLUGIN_VERSION).toBe("1.0.1");
+    expect(PLUGIN_USER_AGENT).toBe("paymos-strapi/1.0.1");
     expect(SUPPORTED_ASSETS).toEqual(["USDT", "USDC", "USD1", "DAI", "XAUT"]);
     expect(DEPOSIT_NETWORKS).toHaveLength(13);
     expect(WITHDRAWAL_NETWORKS).toHaveLength(11);
@@ -307,7 +413,7 @@ describe("PaymosClient HTTP requests", () => {
       const headers = init?.headers as Record<string, string>;
       expect(headers["X-Request-Timestamp"]).toBe("1700000000");
       expect(headers.Authorization).toMatch(/^HMAC-SHA256 pk_test_key:/);
-      expect(headers["User-Agent"]).toBe("paymos-strapi/1.0.0");
+      expect(headers["User-Agent"]).toBe("paymos-strapi/1.0.1");
       expect(headers["Content-Type"]).toBe("application/json");
 
       const sentBody = JSON.parse(String(init?.body));
@@ -635,21 +741,23 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
     expect((getCtx.getResult().body as { status: string }).status).toBe("paid");
   });
 
-  it("controller preserves HTTP 502 on upstream 5xx even when ctx.internalServerError is defined", async () => {
+  it("controller preserves HTTP 502 RFC 9457 ProblemDetails on upstream 5xx without leaking upstream message", async () => {
+    const canary = "CANARY_UPSTREAM_503_DETAIL_DO_NOT_LEAK";
+    const upstreamCodeCanary = "upstream_maintenance_canary_503";
     const fetchMock = vi.fn(async () =>
       new Response(
         JSON.stringify({
           type: "about:blank",
           title: "Service Unavailable",
           status: 503,
-          detail: "Upstream unavailable.",
-          code: "unavailable",
+          detail: canary,
+          code: upstreamCodeCanary,
         }),
         { status: 503 },
       ),
     );
 
-    const { strapi } = createMockStrapi({
+    const { strapi, logs } = createMockStrapi({
       fetchImpl: fetchMock as unknown as typeof fetch,
       clock: () => 1700000000 * 1000,
     });
@@ -658,21 +766,19 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
       .controller<ReturnType<typeof createPaymosController>>("paymos");
 
     const ctx = createMockCtx({ params: { id: "inv_503" } });
-    const internalSpy = vi.fn(ctx.internalServerError);
-    ctx.internalServerError = internalSpy;
 
     await controller.getInvoice(ctx);
-    expect(internalSpy).not.toHaveBeenCalled();
-    expect(ctx.getResult().status).toBe(502);
-    expect(ctx.getResult().body).toMatchObject({
-      error: {
-        status: 502,
-        message: "Upstream unavailable.",
-      },
+    const problem = expectProblemResponse(ctx, {
+      status: 502,
+      title: "Bad Gateway",
+      code: "upstream_error",
+      forbiddenCanaries: [canary, upstreamCodeCanary],
     });
+    expect(problem.detail).toBe("Paymos upstream service is currently unavailable.");
+    expect(logs.error.length).toBeGreaterThan(0);
   });
 
-  it("controller.createInvoice returns HTTP 400 (not 500) for malformed products payloads", async () => {
+  it("controller.createInvoice returns HTTP 400 RFC 9457 ProblemDetails for malformed payloads", async () => {
     const fetchMock = vi.fn();
     const { strapi } = createMockStrapi({
       fetchImpl: fetchMock as unknown as typeof fetch,
@@ -681,6 +787,32 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
     const controller = strapi
       .plugin("paymos")
       .controller<ReturnType<typeof createPaymosController>>("paymos");
+
+    const nonObjectCtx = createMockCtx({ request: { body: ["bad"] } });
+    await controller.createInvoice(nonObjectCtx);
+    expectProblemResponse(nonObjectCtx, {
+      status: 400,
+      title: "Bad Request",
+      code: "invalid_request",
+    });
+
+    const missingAmountCtx = createMockCtx({ request: { body: { currency: "USD" } } });
+    await controller.createInvoice(missingAmountCtx);
+    expectProblemResponse(missingAmountCtx, {
+      status: 400,
+      title: "Bad Request",
+      code: "invalid_amount",
+    });
+
+    const badCurrencyCtx = createMockCtx({
+      request: { body: { amount: "25.00", currency: 123 } },
+    });
+    await controller.createInvoice(badCurrencyCtx);
+    expectProblemResponse(badCurrencyCtx, {
+      status: 400,
+      title: "Bad Request",
+      code: "invalid_currency",
+    });
 
     const nullItemCtx = createMockCtx({
       request: {
@@ -693,7 +825,11 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
       },
     });
     await controller.createInvoice(nullItemCtx);
-    expect(nullItemCtx.getResult().status).toBe(400);
+    expectProblemResponse(nullItemCtx, {
+      status: 400,
+      title: "Bad Request",
+      code: "invalid_products",
+    });
 
     const nonStringUnitAmountCtx = createMockCtx({
       request: {
@@ -706,7 +842,11 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
       },
     });
     await controller.createInvoice(nonStringUnitAmountCtx);
-    expect(nonStringUnitAmountCtx.getResult().status).toBe(400);
+    expectProblemResponse(nonStringUnitAmountCtx, {
+      status: 400,
+      title: "Bad Request",
+      code: "invalid_products",
+    });
 
     const badQuantityCtx = createMockCtx({
       request: {
@@ -719,7 +859,11 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
       },
     });
     await controller.createInvoice(badQuantityCtx);
-    expect(badQuantityCtx.getResult().status).toBe(400);
+    expectProblemResponse(badQuantityCtx, {
+      status: 400,
+      title: "Bad Request",
+      code: "invalid_products",
+    });
 
     const nonArrayProductsCtx = createMockCtx({
       request: {
@@ -732,9 +876,332 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
       },
     });
     await controller.createInvoice(nonArrayProductsCtx);
-    expect(nonArrayProductsCtx.getResult().status).toBe(400);
+    expectProblemResponse(nonArrayProductsCtx, {
+      status: 400,
+      title: "Bad Request",
+      code: "invalid_products",
+    });
+
+    const badDescriptionCtx = createMockCtx({
+      request: {
+        body: {
+          amount: "25.00",
+          currency: "USD",
+          externalOrderId: "ord-bad-5",
+          products: [{ title: "Item", quantity: 1, unit_amount: "25.00", description: 99 }],
+        },
+      },
+    });
+    await controller.createInvoice(badDescriptionCtx);
+    expectProblemResponse(badDescriptionCtx, {
+      status: 400,
+      title: "Bad Request",
+      code: "invalid_products",
+    });
+
+    const missingIdCtx = createMockCtx({ params: { id: "   " } });
+    await controller.getInvoice(missingIdCtx);
+    expectProblemResponse(missingIdCtx, {
+      status: 400,
+      title: "Bad Request",
+      code: "invalid_invoice_id",
+    });
 
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("maps upstream PaymosApiError statuses to RFC 9457 ProblemDetails and never leaks error.message or secrets", async () => {
+    const cases: Array<{
+      upstreamStatus: number;
+      expectedStatus: number;
+      expectedTitle: string;
+      expectedCode: string;
+    }> = [
+      { upstreamStatus: 400, expectedStatus: 400, expectedTitle: "Bad Request", expectedCode: "upstream_bad_request" },
+      { upstreamStatus: 401, expectedStatus: 401, expectedTitle: "Unauthorized", expectedCode: "upstream_unauthorized" },
+      { upstreamStatus: 403, expectedStatus: 403, expectedTitle: "Forbidden", expectedCode: "upstream_forbidden" },
+      { upstreamStatus: 404, expectedStatus: 404, expectedTitle: "Not Found", expectedCode: "upstream_not_found" },
+      { upstreamStatus: 409, expectedStatus: 409, expectedTitle: "Conflict", expectedCode: "upstream_conflict" },
+      { upstreamStatus: 422, expectedStatus: 422, expectedTitle: "Unprocessable Entity", expectedCode: "upstream_unprocessable_entity" },
+      { upstreamStatus: 429, expectedStatus: 429, expectedTitle: "Too Many Requests", expectedCode: "upstream_rate_limited" },
+      { upstreamStatus: 500, expectedStatus: 502, expectedTitle: "Bad Gateway", expectedCode: "upstream_error" },
+    ];
+
+    for (const tc of cases) {
+      const canary = `CANARY_API_LEAK_${tc.upstreamStatus}`;
+      const secretCanary = `sk_live_secretCanary${tc.upstreamStatus}`;
+      const fetchMock = vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            type: "about:blank",
+            title: "Upstream Failure",
+            status: tc.upstreamStatus,
+            detail: `${canary} ${secretCanary}`,
+            code: "internal_upstream_code",
+            field: "internal_field",
+          }),
+          { status: tc.upstreamStatus },
+        ),
+      );
+
+      const { strapi, logs } = createMockStrapi({
+        fetchImpl: fetchMock as unknown as typeof fetch,
+        clock: () => 1700000000 * 1000,
+      });
+      const controller = strapi
+        .plugin("paymos")
+        .controller<ReturnType<typeof createPaymosController>>("paymos");
+
+      const ctx = createMockCtx({ params: { id: "inv_test" } });
+      await controller.getInvoice(ctx);
+
+      expectProblemResponse(ctx, {
+        status: tc.expectedStatus,
+        title: tc.expectedTitle,
+        code: tc.expectedCode,
+        forbiddenCanaries: [canary, secretCanary, "internal_upstream_code", "internal_field"],
+      });
+
+      const loggedText = logs.error.map((args) => args.join(" ")).join("\n");
+      expect(loggedText).not.toContain(secretCanary);
+      expect(loggedText).toContain("[REDACTED_KEY]");
+    }
+  });
+
+  it("never leaks canary messages from PaymosConfigurationError, PaymosApiError, PaymosWebhookError, transport errors, or unexpected errors", async () => {
+    const configCanary = "CANARY_CONFIG_ERROR_MSG pk_live_leak123 sk_live_leak456";
+    const apiCanary = "CANARY_API_ERROR_MSG whsec_leak789";
+    const webhookSecretCanary = "CANARY_WEBHOOK_SECRET_ERR whsec_secret000";
+    const webhookSigCanary = "CANARY_WEBHOOK_SIG_ERR";
+    const webhookPayloadCanary = "CANARY_WEBHOOK_PAYLOAD_ERR";
+    const unexpectedCanary = "CANARY_UNEXPECTED_THROW_MSG";
+
+    const createCustomStrapi = (serviceOverrides: Partial<ReturnType<typeof createPaymosService>>) => {
+      const { strapi, logs } = createMockStrapi();
+      const baseService = strapi.plugin("paymos").service<ReturnType<typeof createPaymosService>>("paymos");
+      const customService = { ...baseService, ...serviceOverrides };
+      const wrappedStrapi: StrapiInstance = {
+        ...strapi,
+        plugin(name: string) {
+          const handle = strapi.plugin(name);
+          return {
+            ...handle,
+            service: <T = unknown>() => customService as unknown as T,
+          };
+        },
+      };
+      return {
+        controller: createPaymosController({ strapi: wrappedStrapi }),
+        logs,
+      };
+    };
+
+    // 1. PaymosConfigurationError -> 500 configuration_error
+    {
+      const { controller, logs } = createCustomStrapi({
+        createInvoice: vi.fn(async () => {
+          throw new PaymosConfigurationError(configCanary);
+        }),
+      });
+      const ctx = createMockCtx({ request: { body: { amount: "10.00", currency: "USD" } } });
+      await controller.createInvoice(ctx);
+      expectProblemResponse(ctx, {
+        status: 500,
+        title: "Internal Server Error",
+        code: "configuration_error",
+        forbiddenCanaries: ["CANARY_CONFIG_ERROR_MSG", "pk_live_leak123", "sk_live_leak456"],
+      });
+      const logged = logs.error.map((args) => args.join(" ")).join("\n");
+      expect(logged).not.toContain("pk_live_leak123");
+      expect(logged).not.toContain("sk_live_leak456");
+    }
+
+    // 2. PaymosApiError -> mapped status + no canary leak
+    {
+      const { controller, logs } = createCustomStrapi({
+        getInvoice: vi.fn(async () => {
+          throw new PaymosApiError(409, apiCanary, JSON.stringify({ detail: apiCanary }));
+        }),
+      });
+      const ctx = createMockCtx({ params: { id: "inv_canary" } });
+      await controller.getInvoice(ctx);
+      expectProblemResponse(ctx, {
+        status: 409,
+        title: "Conflict",
+        code: "upstream_conflict",
+        forbiddenCanaries: ["CANARY_API_ERROR_MSG", "whsec_leak789"],
+      });
+      const logged = logs.error.map((args) => args.join(" ")).join("\n");
+      expect(logged).not.toContain("whsec_leak789");
+      expect(logged).toContain("[REDACTED_SECRET]");
+    }
+
+    // 3. Unexpected non-Paymos Error -> 500 internal_error + no canary leak
+    {
+      const { controller, logs } = createCustomStrapi({
+        getInvoice: vi.fn(async () => {
+          throw new Error(unexpectedCanary);
+        }),
+      });
+      const ctx = createMockCtx({ params: { id: "inv_boom" } });
+      await controller.getInvoice(ctx);
+      expectProblemResponse(ctx, {
+        status: 500,
+        title: "Internal Server Error",
+        code: "internal_error",
+        forbiddenCanaries: [unexpectedCanary],
+      });
+      expect(logs.error.length).toBeGreaterThan(0);
+    }
+
+    // 4. Transport/network PaymosError -> 502 upstream_error + no canary leak
+    {
+      const netCanary = "CANARY_ECONNREFUSED_10_0_0_1";
+      const fetchMock = vi.fn(async () => {
+        throw new Error(netCanary);
+      });
+      const { strapi, logs } = createMockStrapi({
+        fetchImpl: fetchMock as unknown as typeof fetch,
+      });
+      const controller = strapi
+        .plugin("paymos")
+        .controller<ReturnType<typeof createPaymosController>>("paymos");
+      const ctx = createMockCtx({ params: { id: "inv_net" } });
+      await controller.getInvoice(ctx);
+      expectProblemResponse(ctx, {
+        status: 502,
+        title: "Bad Gateway",
+        code: "upstream_error",
+        forbiddenCanaries: [netCanary],
+      });
+      expect(logs.error.length).toBeGreaterThan(0);
+    }
+
+    // 5. PaymosWebhookError canaries for missing_secret (uniform 401), signature_mismatch (401), invalid_payload (400)
+    for (const tc of [
+      {
+        reason: "missing_secret" as const,
+        message: webhookSecretCanary,
+        status: 401,
+        title: "Unauthorized",
+        code: "invalid_signature",
+        detail: "Invalid Paymos webhook signature.",
+        expectErrorLog: true,
+      },
+      {
+        reason: "signature_mismatch" as const,
+        message: webhookSigCanary,
+        status: 401,
+        title: "Unauthorized",
+        code: "invalid_signature",
+        detail: "Invalid Paymos webhook signature.",
+        expectErrorLog: false,
+      },
+      {
+        reason: "invalid_payload" as const,
+        message: webhookPayloadCanary,
+        status: 400,
+        title: "Bad Request",
+        code: "invalid_payload",
+        detail: "Invalid Paymos webhook payload.",
+        expectErrorLog: false,
+      },
+    ]) {
+      const { controller, logs } = createCustomStrapi({
+        verifyWebhook: vi.fn(() => {
+          throw new PaymosWebhookError(tc.reason, tc.message);
+        }),
+      });
+      const rawBody = '{"event_id":"evt_1"}';
+      const bodyWithRaw = Object.assign(JSON.parse(rawBody), { [UNPARSED_BODY_SYMBOL]: rawBody });
+      const ctx = createMockCtx({
+        request: {
+          body: bodyWithRaw,
+          headers: { "X-Webhook-Signature": "t=1700000000,v1=deadbeef" },
+        },
+      });
+      await controller.webhook(ctx);
+      const problem = expectProblemResponse(ctx, {
+        status: tc.status,
+        title: tc.title,
+        code: tc.code,
+        forbiddenCanaries: [tc.message, "whsec_secret000", "configuration_error"],
+      });
+      expect(problem.detail).toBe(tc.detail);
+      if (tc.expectErrorLog) {
+        const logged = logs.error.map((args) => args.join(" ")).join("\n");
+        expect(logged).toContain("missing_secret");
+        expect(logged).not.toContain("whsec_secret000");
+        expect(logged).toContain("[REDACTED_SECRET]");
+      }
+    }
+
+    // 5b. PaymosConfigurationError on public webhook returns uniform 401 invalid_signature (no 500 config oracle)
+    {
+      const webhookConfigCanary = "CANARY_WEBHOOK_CFG_LEAK sk_live_whcfg123";
+      const { controller, logs } = createCustomStrapi({
+        verifyWebhook: vi.fn(() => {
+          throw new PaymosConfigurationError(webhookConfigCanary);
+        }),
+      });
+      const rawBody = '{"event_id":"evt_1"}';
+      const bodyWithRaw = Object.assign(JSON.parse(rawBody), { [UNPARSED_BODY_SYMBOL]: rawBody });
+      const ctx = createMockCtx({
+        request: {
+          body: bodyWithRaw,
+          headers: { "X-Webhook-Signature": "t=1700000000,v1=deadbeef" },
+        },
+      });
+      await controller.webhook(ctx);
+      const problem = expectProblemResponse(ctx, {
+        status: 401,
+        title: "Unauthorized",
+        code: "invalid_signature",
+        forbiddenCanaries: [webhookConfigCanary, "sk_live_whcfg123", "configuration_error"],
+      });
+      expect(problem.detail).toBe("Invalid Paymos webhook signature.");
+      const logged = logs.error.map((args) => args.join(" ")).join("\n");
+      expect(logged).toContain("configuration error");
+      expect(logged).not.toContain("sk_live_whcfg123");
+      expect(logged).toContain("[REDACTED_KEY]");
+    }
+
+    // 6. Error thrown inside onWebhookEvent callback -> 500 internal_error + no canary leak
+    {
+      const callbackCanary = "CANARY_WEBHOOK_HANDLER_DB_CRASH whsec_cb999";
+      const { strapi, logs } = createMockStrapi({
+        webhookSecret: "whsec_test_secret",
+        clock: () => 1700000000 * 1000,
+        onWebhookEvent: async () => {
+          throw new Error(callbackCanary);
+        },
+      });
+      const controller = strapi
+        .plugin("paymos")
+        .controller<ReturnType<typeof createPaymosController>>("paymos");
+      const rawBody =
+        '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123"}}';
+      const withRaw = Object.assign(JSON.parse(rawBody), { [UNPARSED_BODY_SYMBOL]: rawBody });
+      const ctx = createMockCtx({
+        request: {
+          body: withRaw,
+          headers: {
+            "X-Webhook-Signature":
+              "t=1700000000,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b",
+          },
+        },
+      });
+      await controller.webhook(ctx);
+      expectProblemResponse(ctx, {
+        status: 500,
+        title: "Internal Server Error",
+        code: "internal_error",
+        forbiddenCanaries: ["CANARY_WEBHOOK_HANDLER_DB_CRASH", "whsec_cb999"],
+      });
+      const logged = logs.error.map((args) => args.join(" ")).join("\n");
+      expect(logged).not.toContain("whsec_cb999");
+      expect(logged).toContain("[REDACTED_SECRET]");
+    }
   });
 
   it("controller.webhook verifies raw body via Symbol.for('unparsedBody') and invokes onWebhookEvent", async () => {
@@ -762,14 +1229,12 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
     });
 
     await controller.webhook(ctx);
-    expect(ctx.getResult()).toEqual({
-      status: 200,
-      body: {
-        received: true,
-        verified: true,
-        event_id: "evt_123",
-        event_type: "invoice.paid",
-      },
+    expect(ctx.getResult().status).toBe(200);
+    expect(ctx.getResult().body).toEqual({
+      received: true,
+      verified: true,
+      event_id: "evt_123",
+      event_type: "invoice.paid",
     });
     expect(onWebhookEvent).toHaveBeenCalledTimes(1);
     expect(onWebhookEvent.mock.calls[0]?.[0]).toMatchObject({
@@ -778,8 +1243,8 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
     });
   });
 
-  it("controller.webhook rejects missing unparsedBody, missing header, non-canonical header, and invalid signatures", async () => {
-    const { strapi } = createMockStrapi({
+  it("controller.webhook rejects missing unparsedBody without leaking middleware details, and returns uniform 401 invalid_signature across auth/config failures", async () => {
+    const { strapi, logs } = createMockStrapi({
       webhookSecret: "whsec_test_secret",
       clock: () => 1700000000 * 1000,
     });
@@ -789,8 +1254,15 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
       '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123"}}';
     const validSig =
       "t=1700000000,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b";
+    const expectedUniform401: PaymosProblemResponse = {
+      type: `${PROBLEM_TYPE_BASE}#invalid_signature`,
+      title: "Unauthorized",
+      status: 401,
+      detail: "Invalid Paymos webhook signature.",
+      code: "invalid_signature",
+    };
 
-    // 1. Missing Symbol.for('unparsedBody') -> 400
+    // 1. Missing Symbol.for('unparsedBody') -> 400 invalid_payload (no strapi::body / includeUnparsed leak)
     const noRawCtx = createMockCtx({
       request: {
         body: JSON.parse(rawBody),
@@ -798,9 +1270,17 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
       },
     });
     await controller.webhook(noRawCtx);
-    expect(noRawCtx.getResult().status).toBe(400);
+    const missingRawProblem = expectProblemResponse(noRawCtx, {
+      status: 400,
+      title: "Bad Request",
+      code: "invalid_payload",
+      forbiddenCanaries: ["strapi::body", "includeUnparsed", "unparsed"],
+    });
+    expect(missingRawProblem.detail).toBe("Raw request body is required.");
+    expect(logs.error.map((args) => args.join(" ")).join("\n")).toContain("strapi::body");
+    expect(logs.error.map((args) => args.join(" ")).join("\n")).toContain("includeUnparsed");
 
-    // 2. Missing X-Webhook-Signature header -> 401
+    // 2. Missing X-Webhook-Signature header -> uniform 401 invalid_signature
     const withRaw = Object.assign(JSON.parse(rawBody), { [UNPARSED_BODY_SYMBOL]: rawBody });
     const missingHeaderCtx = createMockCtx({
       request: {
@@ -809,9 +1289,15 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
       },
     });
     await controller.webhook(missingHeaderCtx);
-    expect(missingHeaderCtx.getResult().status).toBe(401);
+    expect(
+      expectProblemResponse(missingHeaderCtx, {
+        status: 401,
+        title: "Unauthorized",
+        code: "invalid_signature",
+      }),
+    ).toEqual(expectedUniform401);
 
-    // 3. Non-canonical wrong header is never accepted -> 401
+    // 3. Non-canonical wrong header is never accepted -> uniform 401 invalid_signature
     const wrongHeaderCtx = createMockCtx({
       request: {
         body: withRaw,
@@ -821,9 +1307,31 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
       },
     });
     await controller.webhook(wrongHeaderCtx);
-    expect(wrongHeaderCtx.getResult().status).toBe(401);
+    expect(
+      expectProblemResponse(wrongHeaderCtx, {
+        status: 401,
+        title: "Unauthorized",
+        code: "invalid_signature",
+      }),
+    ).toEqual(expectedUniform401);
 
-    // 4. Tampered raw body -> 401
+    // 4a. Malformed X-Webhook-Signature header -> uniform 401 invalid_signature
+    const malformedHeaderCtx = createMockCtx({
+      request: {
+        body: withRaw,
+        headers: { "X-Webhook-Signature": "not-a-valid-header" },
+      },
+    });
+    await controller.webhook(malformedHeaderCtx);
+    expect(
+      expectProblemResponse(malformedHeaderCtx, {
+        status: 401,
+        title: "Unauthorized",
+        code: "invalid_signature",
+      }),
+    ).toEqual(expectedUniform401);
+
+    // 4b. Tampered raw body -> uniform 401 invalid_signature
     const tamperedRaw = rawBody.replace("inv_123", "inv_tampered");
     const tamperedBody = Object.assign(JSON.parse(tamperedRaw), {
       [UNPARSED_BODY_SYMBOL]: tamperedRaw,
@@ -835,10 +1343,55 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
       },
     });
     await controller.webhook(tamperedCtx);
-    expect(tamperedCtx.getResult().status).toBe(401);
+    expect(
+      expectProblemResponse(tamperedCtx, {
+        status: 401,
+        title: "Unauthorized",
+        code: "invalid_signature",
+      }),
+    ).toEqual(expectedUniform401);
 
-    // 5. Missing webhook secret -> 500
-    const { strapi: noSecretStrapi } = createMockStrapi({
+    // 5. Timestamp outside replay window -> uniform 401 invalid_signature
+    const { strapi: lateStrapi } = createMockStrapi({
+      webhookSecret: "whsec_test_secret",
+      clock: () => 1700000500 * 1000,
+    });
+    const lateController = lateStrapi
+      .plugin("paymos")
+      .controller<ReturnType<typeof createPaymosController>>("paymos");
+    const staleCtx = createMockCtx({
+      request: {
+        body: withRaw,
+        headers: { "X-Webhook-Signature": validSig },
+      },
+    });
+    await lateController.webhook(staleCtx);
+    expect(
+      expectProblemResponse(staleCtx, {
+        status: 401,
+        title: "Unauthorized",
+        code: "invalid_signature",
+      }),
+    ).toEqual(expectedUniform401);
+
+    // 6. Valid signature over invalid JSON payload -> 400 invalid_payload
+    const invalidJsonRaw = "{not-valid-json";
+    const invalidJsonSig = signWebhook("whsec_test_secret", invalidJsonRaw, 1700000000);
+    const invalidPayloadCtx = createMockCtx({
+      request: {
+        body: invalidJsonRaw,
+        headers: { "X-Webhook-Signature": invalidJsonSig },
+      },
+    });
+    await controller.webhook(invalidPayloadCtx);
+    expectProblemResponse(invalidPayloadCtx, {
+      status: 400,
+      title: "Bad Request",
+      code: "invalid_payload",
+    });
+
+    // 7. Missing webhook secret -> uniform 401 invalid_signature (zero config-presence oracle; logged via strapi.log.error)
+    const { strapi: noSecretStrapi, logs: noSecretLogs } = createMockStrapi({
       webhookSecret: "",
       clock: () => 1700000000 * 1000,
     });
@@ -852,6 +1405,51 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
       },
     });
     await noSecretController.webhook(noSecretCtx);
-    expect(noSecretCtx.getResult().status).toBe(500);
+    expect(
+      expectProblemResponse(noSecretCtx, {
+        status: 401,
+        title: "Unauthorized",
+        code: "invalid_signature",
+        forbiddenCanaries: ["configuration_error", "not configured", "secret"],
+      }),
+    ).toEqual(expectedUniform401);
+    expect(noSecretLogs.error.map((args) => args.join(" ")).join("\n")).toContain("missing_secret");
+
+    // 8. Misconfigured plugin config (invalid webhookToleranceSeconds / baseUrl / timeoutMs) -> uniform 401 invalid_signature
+    for (const badConfig of [
+      { webhookToleranceSeconds: -1 },
+      { baseUrl: "http://api.paymos.io" },
+      { timeoutMs: 0 },
+    ] as Partial<PaymosPluginConfig>[]) {
+      const { strapi: badCfgStrapi, logs: badCfgLogs } = createMockStrapi({
+        webhookSecret: "whsec_test_secret",
+        clock: () => 1700000000 * 1000,
+        ...badConfig,
+      });
+      const badCfgController = badCfgStrapi
+        .plugin("paymos")
+        .controller<ReturnType<typeof createPaymosController>>("paymos");
+      const badCfgCtx = createMockCtx({
+        request: {
+          body: withRaw,
+          headers: { "X-Webhook-Signature": validSig },
+        },
+      });
+      await badCfgController.webhook(badCfgCtx);
+      expect(
+        expectProblemResponse(badCfgCtx, {
+          status: 401,
+          title: "Unauthorized",
+          code: "invalid_signature",
+          forbiddenCanaries: [
+            "configuration_error",
+            "webhookToleranceSeconds",
+            "baseUrl",
+            "timeoutMs",
+          ],
+        }),
+      ).toEqual(expectedUniform401);
+      expect(badCfgLogs.error.length).toBeGreaterThan(0);
+    }
   });
 });

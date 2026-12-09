@@ -25,7 +25,7 @@ export function bootstrap({ strapi }: { strapi: StrapiInstance }): void {
   }
   if (!cfg.webhookSecret) {
     strapi.log?.warn?.(
-      "strapi-plugin-paymos: PAYMOS_WEBHOOK_SECRET is not configured yet. Incoming webhooks will return HTTP 500 until configured.",
+      "strapi-plugin-paymos: PAYMOS_WEBHOOK_SECRET is not configured yet. Incoming webhooks will be rejected with HTTP 401 until configured.",
     );
   }
 }
@@ -37,7 +37,12 @@ export * from "./config";
 export * from "./types";
 export { createPaymosService, resolvePluginConfig } from "./services/paymos";
 export type { PaymosService } from "./services/paymos";
-export { createPaymosController, UNPARSED_BODY_SYMBOL } from "./controllers/paymos";
+export {
+  createPaymosController,
+  PROBLEM_CONTENT_TYPE,
+  PROBLEM_TYPE_BASE,
+  UNPARSED_BODY_SYMBOL,
+} from "./controllers/paymos";
 export type { PaymosController } from "./controllers/paymos";
 export { contentApiRoutes } from "./routes";
 export type { StrapiRouteDefinition, StrapiRouterDefinition } from "./routes";

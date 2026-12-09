@@ -188,6 +188,14 @@ export interface PaymosProblemDetails {
   errors?: PaymosProblemErrorItem[];
 }
 
+export interface PaymosProblemResponse {
+  type: string;
+  title: string;
+  status: number;
+  detail: string;
+  code: string;
+}
+
 export interface PaymosPluginConfig {
   apiKey: string;
   apiSecret: string;
@@ -242,7 +250,9 @@ export interface StrapiRequestContext {
   headers?: Record<string, string | string[] | undefined>;
   status?: number;
   body?: unknown;
+  type?: string;
   get?: (headerName: string) => string | undefined;
+  set?: (headerName: string, value: string | string[]) => void;
   send?: (payload: unknown, status?: number) => unknown;
   badRequest?: (message?: string, details?: unknown) => unknown;
   unauthorized?: (message?: string, details?: unknown) => unknown;

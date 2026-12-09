@@ -1,6 +1,6 @@
 {
   "name": "strapi-plugin-paymos",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Official Paymos custodial crypto payment gateway plugin for Strapi v5 — accept 4 stablecoins (USDT, USDC, USD1, DAI) and gold-backed XAUT across 13 mainnet networks.",
   "license": "MIT",
   "author": "Paymos Labs <support@paymos.io>",
