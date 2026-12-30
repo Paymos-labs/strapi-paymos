@@ -3,6 +3,8 @@ import {
   DEFAULT_TIMEOUT_MS,
   DEFAULT_WEBHOOK_TOLERANCE_SECONDS,
   PaymosConfigurationError,
+  classifyApiKeyEnvironment,
+  classifyWebhookSecretEnvironment,
   normalizeBaseUrl,
 } from "./client";
 import type { PaymosPluginConfig, StrapiEnvHelper } from "./types";
@@ -59,6 +61,17 @@ export function validateConfig(rawConfig: unknown): void {
     throw new PaymosConfigurationError(
       'Paymos "apiKey" must be a Payment API key starting with "pk_live_" or "pk_test_".',
     );
+  }
+
+  const webhookSecret = (cfg.webhookSecret ?? "").trim();
+  if (apiKey !== "" && webhookSecret !== "") {
+    const apiEnv = classifyApiKeyEnvironment(apiKey);
+    const webhookEnv = classifyWebhookSecretEnvironment(webhookSecret);
+    if (apiEnv !== null && webhookEnv !== null && apiEnv !== webhookEnv) {
+      throw new PaymosConfigurationError(
+        `Paymos "webhookSecret" environment (${webhookEnv}) does not match "apiKey" environment (${apiEnv}).`,
+      );
+    }
   }
 
   const baseUrl = (cfg.baseUrl ?? DEFAULT_PAYMOS_BASE_URL).trim();

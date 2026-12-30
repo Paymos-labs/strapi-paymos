@@ -9,6 +9,7 @@ import plugin, {
   PaymosApiError,
   PaymosClient,
   PaymosConfigurationError,
+  PaymosError,
   PaymosWebhookError,
   SUPPORTED_ASSETS,
   UNPARSED_BODY_SYMBOL,
@@ -20,6 +21,7 @@ import plugin, {
   createDefaultConfig,
   createPaymosController,
   createPaymosService,
+  encodePathSegment,
   sha256Hex,
   signRequestHeaders,
   signWebhook,
@@ -1180,14 +1182,13 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
         .plugin("paymos")
         .controller<ReturnType<typeof createPaymosController>>("paymos");
       const rawBody =
-        '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123"}}';
+        '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123","is_test":true}}';
       const withRaw = Object.assign(JSON.parse(rawBody), { [UNPARSED_BODY_SYMBOL]: rawBody });
       const ctx = createMockCtx({
         request: {
           body: withRaw,
           headers: {
-            "X-Webhook-Signature":
-              "t=1700000000,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b",
+            "X-Webhook-Signature": signWebhook("whsec_test_secret", rawBody, 1700000000),
           },
         },
       });
@@ -1214,16 +1215,19 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
     const controller = strapi.plugin("paymos").controller<ReturnType<typeof createPaymosController>>("paymos");
 
     const rawBody =
-      '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123"}}';
+      '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123","is_test":true}}';
     const parsedWithSymbol: Record<PropertyKey, unknown> = JSON.parse(rawBody);
     parsedWithSymbol[UNPARSED_BODY_SYMBOL] = rawBody;
+    const validDualHeader = signWebhook("whsec_test_secret", rawBody, 1700000000).replace(
+      "t=1700000000,v1=",
+      "t=1700000000,v1=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff,v1=",
+    );
 
     const ctx = createMockCtx({
       request: {
         body: parsedWithSymbol,
         headers: {
-          "X-Webhook-Signature":
-            "t=1700000000,v1=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b",
+          "X-Webhook-Signature": validDualHeader,
         },
       },
     });
@@ -1451,5 +1455,224 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
       ).toEqual(expectedUniform401);
       expect(badCfgLogs.error.length).toBeGreaterThan(0);
     }
+  });
+
+  it("enforces R9-A4-03 whsec_live_/whsec_test_ config parity and HTTP 403 environment_mismatch before dispatch", async () => {
+    // 1. validateConfig rejects explicit whsec_live_/whsec_test_ conflicts against apiKey env
+    expect(() =>
+      validateConfig({
+        apiKey: "pk_live_prod",
+        apiSecret: "sk_live_prod",
+        webhookSecret: "whsec_test_wrong",
+      }),
+    ).toThrowError(PaymosConfigurationError);
+    expect(() =>
+      validateConfig({
+        apiKey: "pk_test_sb",
+        apiSecret: "sk_test_sb",
+        webhookSecret: "whsec_live_wrong",
+      }),
+    ).toThrowError(PaymosConfigurationError);
+    expect(() =>
+      validateConfig({
+        apiKey: "pk_live_prod",
+        apiSecret: "sk_live_prod",
+        webhookSecret: "whsec_live_ok",
+      }),
+    ).not.toThrow();
+
+    // 2. Sandbox event delivered to Live config -> HTTP 403 environment_mismatch BEFORE onWebhookEvent
+    const onWebhookEvent = vi.fn();
+    const liveSecret = "whsec_live_strapi_1";
+    const { strapi: liveStrapi } = createMockStrapi({
+      apiKey: "pk_live_prod",
+      apiSecret: "sk_live_prod",
+      webhookSecret: liveSecret,
+      clock: () => 1700000000 * 1000,
+      onWebhookEvent,
+    });
+    const liveController = liveStrapi
+      .plugin("paymos")
+      .controller<ReturnType<typeof createPaymosController>>("paymos");
+
+    const sandboxRaw = JSON.stringify({
+      event_id: "evt_sb_in_live",
+      event_type: "invoice.paid",
+      version: 1,
+      occurred_at: 1700000000,
+      data: { invoice_id: "inv_1", is_test: true },
+    });
+    const sbCtx = createMockCtx({
+      request: {
+        body: Object.assign(JSON.parse(sandboxRaw), { [UNPARSED_BODY_SYMBOL]: sandboxRaw }),
+        headers: { "X-Webhook-Signature": signWebhook(liveSecret, sandboxRaw, 1700000000) },
+      },
+    });
+    await liveController.webhook(sbCtx);
+    expectProblemResponse(sbCtx, {
+      status: 403,
+      title: "Forbidden",
+      code: "environment_mismatch",
+    });
+    expect(onWebhookEvent).not.toHaveBeenCalled();
+
+    // 3. Missing or non-boolean data.is_test -> HTTP 403 environment_mismatch
+    for (const badData of [
+      { invoice_id: "inv_missing" },
+      { invoice_id: "inv_str", is_test: "false" },
+      { invoice_id: "inv_zero", is_test: 0 },
+      { invoice_id: "inv_null", is_test: null },
+    ]) {
+      const badRaw = JSON.stringify({
+        event_id: "evt_bad_is_test",
+        event_type: "invoice.paid",
+        version: 1,
+        occurred_at: 1700000000,
+        data: badData,
+      });
+      const badCtx = createMockCtx({
+        request: {
+          body: Object.assign(JSON.parse(badRaw), { [UNPARSED_BODY_SYMBOL]: badRaw }),
+          headers: { "X-Webhook-Signature": signWebhook(liveSecret, badRaw, 1700000000) },
+        },
+      });
+      await liveController.webhook(badCtx);
+      expectProblemResponse(badCtx, {
+        status: 403,
+        title: "Forbidden",
+        code: "environment_mismatch",
+      });
+    }
+    expect(onWebhookEvent).not.toHaveBeenCalled();
+
+    // 4. Conflicting apiKey=pk_live_ + webhookSecret=whsec_test_ -> HTTP 403 environment_mismatch
+    const testSecret = "whsec_test_strapi_conflict";
+    const { strapi: conflictStrapi } = createMockStrapi({
+      apiKey: "pk_live_prod",
+      apiSecret: "sk_live_prod",
+      webhookSecret: testSecret,
+      clock: () => 1700000000 * 1000,
+      onWebhookEvent,
+    });
+    const conflictController = conflictStrapi
+      .plugin("paymos")
+      .controller<ReturnType<typeof createPaymosController>>("paymos");
+    const liveRaw = JSON.stringify({
+      event_id: "evt_live_ok",
+      event_type: "invoice.paid",
+      version: 1,
+      occurred_at: 1700000000,
+      data: { invoice_id: "inv_live_1", is_test: false },
+    });
+    const conflictCtx = createMockCtx({
+      request: {
+        body: Object.assign(JSON.parse(liveRaw), { [UNPARSED_BODY_SYMBOL]: liveRaw }),
+        headers: { "X-Webhook-Signature": signWebhook(testSecret, liveRaw, 1700000000) },
+      },
+    });
+    await conflictController.webhook(conflictCtx);
+    expectProblemResponse(conflictCtx, {
+      status: 403,
+      title: "Forbidden",
+      code: "environment_mismatch",
+    });
+    expect(onWebhookEvent).not.toHaveBeenCalled();
+
+    // 5. Matching Live event passes cleanly -> HTTP 200 and dispatches onWebhookEvent
+    const liveOkCtx = createMockCtx({
+      request: {
+        body: Object.assign(JSON.parse(liveRaw), { [UNPARSED_BODY_SYMBOL]: liveRaw }),
+        headers: { "X-Webhook-Signature": signWebhook(liveSecret, liveRaw, 1700000000) },
+      },
+    });
+    await liveController.webhook(liveOkCtx);
+    expect(liveOkCtx.getResult().status).toBe(200);
+    expect(onWebhookEvent).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses HTTP 3xx and opaqueredirect responses with redirect:'manual' (R9-A4-04)", async () => {
+    for (const status of [301, 302, 307, 308]) {
+      let bodyRead = false;
+      const fetchMock = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+        expect(init?.redirect).toBe("manual");
+        return {
+          type: "basic",
+          status,
+          ok: false,
+          headers: new Headers({ location: "https://evil.example/steal" }),
+          body: { cancel: vi.fn(async () => undefined) },
+          text: async () => {
+            bodyRead = true;
+            return "";
+          },
+        } as unknown as Response;
+      });
+      const client = new PaymosClient({
+        apiKey: "pk_test_key",
+        apiSecret: "sk_test_secret",
+        fetchImpl: fetchMock as unknown as typeof fetch,
+      });
+      await expect(client.getInvoice("inv_redir")).rejects.toThrowError(PaymosError);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(bodyRead).toBe(false);
+    }
+
+    let opaqueBodyRead = false;
+    const opaqueFetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      expect(init?.redirect).toBe("manual");
+      return {
+        type: "opaqueredirect",
+        status: 0,
+        ok: false,
+        headers: new Headers(),
+        body: { cancel: vi.fn(async () => undefined) },
+        text: async () => {
+          opaqueBodyRead = true;
+          return "";
+        },
+      } as unknown as Response;
+    });
+    const opaqueClient = new PaymosClient({
+      apiKey: "pk_test_key",
+      apiSecret: "sk_test_secret",
+      fetchImpl: opaqueFetch as unknown as typeof fetch,
+    });
+    await expect(opaqueClient.getInvoice("inv_opaque")).rejects.toThrowError(PaymosError);
+    expect(opaqueBodyRead).toBe(false);
+  });
+
+  it("rejects '.' and '..' dot-segments in resource IDs and GET /invoices/:id while keeping encodePathSegment('a/b') === 'a%2Fb' (R9-A4-05)", async () => {
+    expect(encodePathSegment("a/b")).toBe("a%2Fb");
+
+    const fetchMock = vi.fn();
+    const client = new PaymosClient({
+      apiKey: "pk_test_key",
+      apiSecret: "sk_test_secret",
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    for (const dotId of [".", "..", " . ", " .. "]) {
+      await expect(client.getInvoice(dotId)).rejects.toThrowError(PaymosConfigurationError);
+      await expect(client.cancelInvoice(dotId, "customer requested")).rejects.toThrowError(
+        PaymosConfigurationError,
+      );
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const { strapi } = createMockStrapi({ fetchImpl: fetchMock as unknown as typeof fetch });
+    const controller = strapi
+      .plugin("paymos")
+      .controller<ReturnType<typeof createPaymosController>>("paymos");
+
+    for (const dotId of [".", ".."]) {
+      const ctx = createMockCtx({ params: { id: dotId } });
+      await controller.getInvoice(ctx);
+      expectProblemResponse(ctx, {
+        status: 400,
+        title: "Bad Request",
+        code: "invalid_invoice_id",
+      });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

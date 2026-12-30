@@ -58,13 +58,44 @@ export const WITHDRAWAL_NETWORKS: readonly PaymosWithdrawalNetwork[] = [
   "PLASMA",
 ] as const;
 
+export type PaymosEnvironment = "live" | "sandbox";
+
 export type PaymosWebhookErrorReason =
   | "missing_secret"
   | "missing_header"
   | "malformed_header"
   | "timestamp_out_of_range"
   | "signature_mismatch"
-  | "invalid_payload";
+  | "invalid_payload"
+  | "environment_mismatch";
+
+export function classifyApiKeyEnvironment(apiKey: string): PaymosEnvironment | null {
+  if (typeof apiKey !== "string") {
+    return null;
+  }
+  const trimmed = apiKey.trim();
+  if (trimmed.startsWith("pk_live_") || trimmed.startsWith("rk_live_")) {
+    return "live";
+  }
+  if (trimmed.startsWith("pk_test_") || trimmed.startsWith("rk_test_")) {
+    return "sandbox";
+  }
+  return null;
+}
+
+export function classifyWebhookSecretEnvironment(secret: string): PaymosEnvironment | null {
+  if (typeof secret !== "string") {
+    return null;
+  }
+  const lower = secret.trim().toLowerCase();
+  if (lower.startsWith("whsec_live_")) {
+    return "live";
+  }
+  if (lower.startsWith("whsec_test_")) {
+    return "sandbox";
+  }
+  return null;
+}
 
 export class PaymosError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -126,6 +157,8 @@ export interface VerifyWebhookOptions {
   secret?: string;
   toleranceSeconds?: number;
   now?: number;
+  expectedEnvironment?: PaymosEnvironment;
+  requireIsTest?: boolean;
 }
 
 export interface SignWebhookOptions {
@@ -141,6 +174,19 @@ export function rfc3986Encode(value: string): string {
 
 export function encodePathSegment(value: string): string {
   return rfc3986Encode(value);
+}
+
+function requireResourceId(value: unknown, fieldName: string): string {
+  const id = typeof value === "string" ? value.trim() : "";
+  if (!id) {
+    throw new PaymosConfigurationError(`${fieldName} must be a non-empty string.`);
+  }
+  if (id === "." || id === "..") {
+    throw new PaymosConfigurationError(
+      `${fieldName} must not be a "." or ".." dot-segment.`,
+    );
+  }
+  return id;
 }
 
 export function buildCanonicalQuery(
@@ -305,6 +351,8 @@ export function verifyWebhook<T = Record<string, unknown>>(params: {
   secret: string;
   toleranceSeconds?: number;
   now?: number;
+  expectedEnvironment?: PaymosEnvironment;
+  requireIsTest?: boolean;
 }): PaymosWebhookEvent<T> {
   const {
     signatureHeader,
@@ -312,6 +360,8 @@ export function verifyWebhook<T = Record<string, unknown>>(params: {
     secret,
     toleranceSeconds = DEFAULT_WEBHOOK_TOLERANCE_SECONDS,
     now = Math.floor(Date.now() / 1000),
+    expectedEnvironment,
+    requireIsTest = false,
   } = params;
 
   if (typeof secret !== "string" || secret.trim() === "") {
@@ -367,6 +417,48 @@ export function verifyWebhook<T = Record<string, unknown>>(params: {
   }
 
   assertWebhookEnvelope(payload);
+
+  const secretEnv = classifyWebhookSecretEnvironment(secret);
+  if (expectedEnvironment !== undefined && secretEnv !== null && secretEnv !== expectedEnvironment) {
+    throw new PaymosWebhookError(
+      "environment_mismatch",
+      "Webhook signing secret environment does not match configured Paymos environment.",
+    );
+  }
+
+  const targetEnv = expectedEnvironment ?? secretEnv;
+  const data = payload.data as Record<string, unknown>;
+  const hasOwnIsTest = Object.prototype.hasOwnProperty.call(data, "is_test");
+  const mustCheckIsTest = expectedEnvironment !== undefined || requireIsTest;
+
+  if (mustCheckIsTest) {
+    if (!hasOwnIsTest || typeof data.is_test !== "boolean") {
+      throw new PaymosWebhookError(
+        "environment_mismatch",
+        'Webhook payload field "data.is_test" must be an explicit boolean.',
+      );
+    }
+    if (targetEnv !== null && data.is_test !== (targetEnv === "sandbox")) {
+      throw new PaymosWebhookError(
+        "environment_mismatch",
+        "Webhook event environment does not match configured Paymos environment.",
+      );
+    }
+  } else if (hasOwnIsTest) {
+    if (typeof data.is_test !== "boolean") {
+      throw new PaymosWebhookError(
+        "environment_mismatch",
+        'Webhook payload field "data.is_test" must be an explicit boolean.',
+      );
+    }
+    if (secretEnv !== null && data.is_test !== (secretEnv === "sandbox")) {
+      throw new PaymosWebhookError(
+        "environment_mismatch",
+        "Webhook event environment does not match webhook signing secret environment.",
+      );
+    }
+  }
+
   return payload as PaymosWebhookEvent<T>;
 }
 
@@ -567,10 +659,7 @@ export class PaymosClient {
   }
 
   async getInvoice(invoiceId: string): Promise<PaymosInvoice> {
-    const id = invoiceId.trim();
-    if (!id) {
-      throw new PaymosConfigurationError("invoiceId must be a non-empty string.");
-    }
+    const id = requireResourceId(invoiceId, "invoiceId");
     return this.request<PaymosInvoice>("GET", `/v1/invoices/${encodePathSegment(id)}`);
   }
 
@@ -588,10 +677,7 @@ export class PaymosClient {
   }
 
   async cancelInvoice(invoiceId: string, reason: string): Promise<PaymosInvoice> {
-    const id = typeof invoiceId === "string" ? invoiceId.trim() : "";
-    if (!id) {
-      throw new PaymosConfigurationError("invoiceId must be a non-empty string.");
-    }
+    const id = requireResourceId(invoiceId, "invoiceId");
     const trimmedReason = typeof reason === "string" ? reason.trim() : "";
     if (!trimmedReason) {
       throw new PaymosConfigurationError("reason is required and must be a non-empty string.");
@@ -634,12 +720,17 @@ export class PaymosClient {
     const secret = (options.secret ?? this.webhookSecret).trim();
     const toleranceSeconds = options.toleranceSeconds ?? this.webhookToleranceSeconds;
     const now = options.now ?? Math.floor(this.clock() / 1000);
+    const expectedEnvironment =
+      options.expectedEnvironment ??
+      (this.apiKey ? (classifyApiKeyEnvironment(this.apiKey) ?? undefined) : undefined);
     return verifyWebhook<T>({
       signatureHeader,
       rawBody,
       secret,
       toleranceSeconds,
       now,
+      expectedEnvironment,
+      requireIsTest: options.requireIsTest,
     });
   }
 
@@ -659,6 +750,9 @@ export class PaymosClient {
       throw new PaymosConfigurationError(
         "Paymos API credentials are required (configure apiKey and apiSecret or PAYMOS_API_KEY and PAYMOS_API_SECRET).",
       );
+    }
+    if (/(?:^|\/)\.\.?(?:\/|$)/.test(path)) {
+      throw new PaymosConfigurationError("Request path must not contain dot-segments.");
     }
 
     const body = payload === undefined ? "" : JSON.stringify(payload);
@@ -691,12 +785,23 @@ export class PaymosClient {
         method,
         headers,
         signal: controller.signal,
+        redirect: "manual",
       };
       if (body !== "") {
         init.body = body;
       }
 
       const response = await this.fetchImpl(`${this.baseUrl}${path}${query}`, init);
+      if (
+        response.type === "opaqueredirect" ||
+        (response.status >= 300 && response.status < 400)
+      ) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new PaymosError(
+          `Paymos API returned unexpected HTTP redirect (${response.status || "opaque"}); redirects are disabled.`,
+        );
+      }
+
       const responseText = await response.text();
 
       if (!response.ok) {

@@ -4,6 +4,7 @@ import {
   PaymosConfigurationError,
   PaymosError,
   PaymosWebhookError,
+  classifyApiKeyEnvironment,
 } from "../client";
 import type { PaymosService } from "../services/paymos";
 import type {
@@ -216,6 +217,15 @@ function mapWebhookError(
       400,
       WEBHOOK_INVALID_PAYLOAD_CODE,
       "Invalid Paymos webhook payload.",
+    );
+  }
+
+  if (error.reason === "environment_mismatch") {
+    return respondProblem(
+      ctx,
+      403,
+      "environment_mismatch",
+      "Webhook environment does not match configured Paymos environment.",
     );
   }
 
@@ -486,6 +496,14 @@ export function createPaymosController({ strapi }: { strapi: StrapiInstance }): 
           "Invoice id parameter is required.",
         );
       }
+      if (invoiceId === "." || invoiceId === "..") {
+        return respondProblem(
+          ctx,
+          400,
+          "invalid_invoice_id",
+          "Invoice id parameter must not be a dot-segment.",
+        );
+      }
 
       try {
         const invoice = await getService().getInvoice(invoiceId);
@@ -522,8 +540,19 @@ export function createPaymosController({ strapi }: { strapi: StrapiInstance }): 
 
       try {
         const service = getService();
-        const event = service.verifyWebhook(signatureHeader, rawBody);
         const cfg = service.getConfig();
+        const trimmedApiKey = (cfg.apiKey ?? "").trim();
+        const apiKeyEnv = trimmedApiKey ? classifyApiKeyEnvironment(trimmedApiKey) : null;
+        const event = service.verifyWebhook(signatureHeader, rawBody, {
+          expectedEnvironment: apiKeyEnv ?? undefined,
+          requireIsTest: true,
+        });
+        if (trimmedApiKey !== "" && apiKeyEnv === null) {
+          throw new PaymosWebhookError(
+            "environment_mismatch",
+            "Configured Paymos API key does not identify a valid environment.",
+          );
+        }
         if (typeof cfg.onWebhookEvent === "function") {
           await cfg.onWebhookEvent(event, { strapi });
         }
