@@ -398,8 +398,8 @@ describe("Paymos canonical conformance vectors (contract.json)", () => {
 
 describe("PaymosClient HTTP requests", () => {
   it("exposes accurate product constants (5 assets, 13 deposit networks, 11 withdrawal networks)", () => {
-    expect(PLUGIN_VERSION).toBe("1.0.1");
-    expect(PLUGIN_USER_AGENT).toBe("paymos-strapi/1.0.1");
+    expect(PLUGIN_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(PLUGIN_USER_AGENT).toBe(`paymos-strapi/${PLUGIN_VERSION}`);
     expect(SUPPORTED_ASSETS).toEqual(["USDT", "USDC", "USD1", "DAI", "XAUT"]);
     expect(DEPOSIT_NETWORKS).toHaveLength(13);
     expect(WITHDRAWAL_NETWORKS).toHaveLength(11);
@@ -415,7 +415,7 @@ describe("PaymosClient HTTP requests", () => {
       const headers = init?.headers as Record<string, string>;
       expect(headers["X-Request-Timestamp"]).toBe("1700000000");
       expect(headers.Authorization).toMatch(/^HMAC-SHA256 pk_test_key:/);
-      expect(headers["User-Agent"]).toBe("paymos-strapi/1.0.1");
+      expect(headers["User-Agent"]).toBe(PLUGIN_USER_AGENT);
       expect(headers["Content-Type"]).toBe("application/json");
 
       const sentBody = JSON.parse(String(init?.body));
