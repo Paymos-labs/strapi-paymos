@@ -174,6 +174,7 @@ function createMockCtx(init: Partial<StrapiRequestContext> = {}): MockCtx {
     params: init.params ?? {},
     query: init.query ?? {},
     headers: init.headers ?? {},
+    state: init.state,
     request: {
       body: init.request?.body,
       rawBody: init.request?.rawBody,
@@ -662,6 +663,40 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
     expect(() =>
       validateConfig({ ...cfg, webhookToleranceSeconds: -1 }),
     ).toThrowError(PaymosConfigurationError);
+
+    expect(() =>
+      validateConfig({ ...cfg, defaultNetwork: 123 as unknown as string }),
+    ).toThrowError(PaymosConfigurationError);
+
+    expect(() =>
+      validateConfig({ ...cfg, customerFeePercent: -1 }),
+    ).toThrowError(PaymosConfigurationError);
+
+    expect(() =>
+      validateConfig({ ...cfg, customerFeePercent: 101 }),
+    ).toThrowError(PaymosConfigurationError);
+
+    expect(() =>
+      validateConfig({ ...cfg, customerFeePercent: Number.NaN }),
+    ).toThrowError(PaymosConfigurationError);
+
+    expect(() =>
+      validateConfig({ ...cfg, allowClientIdOverride: "true" as unknown as boolean }),
+    ).toThrowError(PaymosConfigurationError);
+
+    expect(() =>
+      validateConfig({ ...cfg, allowCrossUserInvoiceAccess: 1 as unknown as boolean }),
+    ).toThrowError(PaymosConfigurationError);
+
+    expect(() =>
+      validateConfig({
+        ...cfg,
+        defaultNetwork: "TRC20",
+        customerFeePercent: 50,
+        allowClientIdOverride: false,
+        allowCrossUserInvoiceAccess: false,
+      }),
+    ).not.toThrow();
   });
 
   it("configures content-api routes with auth: false ONLY on POST /webhook", () => {
@@ -689,8 +724,10 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
   });
 
   it("controller.createInvoice and controller.getInvoice call Paymos via mock fetch", async () => {
-    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+    let sentCreatePayload: Record<string, unknown> | undefined;
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       if (String(input).endsWith("/v1/invoices")) {
+        sentCreatePayload = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
         return new Response(
           JSON.stringify({
             invoice_id: "inv_strapi_1",
@@ -699,7 +736,12 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
             is_final: false,
             is_test: true,
             payment_url: "https://pay.paymos.io/i/inv_strapi_1",
-            order: { external_id: "strapi-ord-1", amount: "25.00", currency: "USD" },
+            order: {
+              external_id: "u_user-1_strapi-ord-1",
+              client_id: "user-1",
+              amount: "25.00",
+              currency: "USD",
+            },
             created_at: 1700000000,
             updated_at: 1700000000,
           }),
@@ -714,7 +756,12 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
           is_final: true,
           is_test: true,
           payment_url: "https://pay.paymos.io/i/inv_strapi_1",
-          order: { external_id: "strapi-ord-1", amount: "25.00", currency: "USD" },
+          order: {
+            external_id: "u_user-1_strapi-ord-1",
+            client_id: "user-1",
+            amount: "25.00",
+            currency: "USD",
+          },
           created_at: 1700000000,
           updated_at: 1700000005,
         }),
@@ -729,6 +776,7 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
     const controller = strapi.plugin("paymos").controller<ReturnType<typeof createPaymosController>>("paymos");
 
     const createCtx = createMockCtx({
+      state: { user: { id: "user-1" } },
       request: {
         body: { amount: "25.00", currency: "usd", externalOrderId: "strapi-ord-1" },
       },
@@ -736,8 +784,18 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
     await controller.createInvoice(createCtx);
     expect(createCtx.getResult().status).toBe(201);
     expect((createCtx.getResult().body as { invoice_id: string }).invoice_id).toBe("inv_strapi_1");
+    expect(sentCreatePayload).toMatchObject({
+      project_id: "prj_1",
+      amount: "25.00",
+      currency: "USD",
+      external_order_id: "u_user-1_strapi-ord-1",
+      client_id: "user-1",
+    });
 
-    const getCtx = createMockCtx({ params: { id: "inv_strapi_1" } });
+    const getCtx = createMockCtx({
+      state: { user: { id: "user-1" } },
+      params: { id: "inv_strapi_1" },
+    });
     await controller.getInvoice(getCtx);
     expect(getCtx.getResult().status).toBe(200);
     expect((getCtx.getResult().body as { status: string }).status).toBe("paid");
@@ -767,7 +825,10 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
       .plugin("paymos")
       .controller<ReturnType<typeof createPaymosController>>("paymos");
 
-    const ctx = createMockCtx({ params: { id: "inv_503" } });
+    const ctx = createMockCtx({
+      state: { user: { id: "user-1" } },
+      params: { id: "inv_503" },
+    });
 
     await controller.getInvoice(ctx);
     const problem = expectProblemResponse(ctx, {
@@ -789,8 +850,9 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
     const controller = strapi
       .plugin("paymos")
       .controller<ReturnType<typeof createPaymosController>>("paymos");
+    const authState = { user: { id: "user-1" } };
 
-    const nonObjectCtx = createMockCtx({ request: { body: ["bad"] } });
+    const nonObjectCtx = createMockCtx({ state: authState, request: { body: ["bad"] } });
     await controller.createInvoice(nonObjectCtx);
     expectProblemResponse(nonObjectCtx, {
       status: 400,
@@ -798,7 +860,7 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
       code: "invalid_request",
     });
 
-    const missingAmountCtx = createMockCtx({ request: { body: { currency: "USD" } } });
+    const missingAmountCtx = createMockCtx({ state: authState, request: { body: { currency: "USD" } } });
     await controller.createInvoice(missingAmountCtx);
     expectProblemResponse(missingAmountCtx, {
       status: 400,
@@ -807,6 +869,7 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
     });
 
     const badCurrencyCtx = createMockCtx({
+      state: authState,
       request: { body: { amount: "25.00", currency: 123 } },
     });
     await controller.createInvoice(badCurrencyCtx);
@@ -817,6 +880,7 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
     });
 
     const nullItemCtx = createMockCtx({
+      state: authState,
       request: {
         body: {
           amount: "25.00",
@@ -834,6 +898,7 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
     });
 
     const nonStringUnitAmountCtx = createMockCtx({
+      state: authState,
       request: {
         body: {
           amount: "25.00",
@@ -851,6 +916,7 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
     });
 
     const badQuantityCtx = createMockCtx({
+      state: authState,
       request: {
         body: {
           amount: "25.00",
@@ -868,6 +934,7 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
     });
 
     const nonArrayProductsCtx = createMockCtx({
+      state: authState,
       request: {
         body: {
           amount: "25.00",
@@ -885,6 +952,7 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
     });
 
     const badDescriptionCtx = createMockCtx({
+      state: authState,
       request: {
         body: {
           amount: "25.00",
@@ -901,7 +969,7 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
       code: "invalid_products",
     });
 
-    const missingIdCtx = createMockCtx({ params: { id: "   " } });
+    const missingIdCtx = createMockCtx({ state: authState, params: { id: "   " } });
     await controller.getInvoice(missingIdCtx);
     expectProblemResponse(missingIdCtx, {
       status: 400,
@@ -954,7 +1022,10 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
         .plugin("paymos")
         .controller<ReturnType<typeof createPaymosController>>("paymos");
 
-      const ctx = createMockCtx({ params: { id: "inv_test" } });
+      const ctx = createMockCtx({
+        state: { user: { id: "user-1" } },
+        params: { id: "inv_test" },
+      });
       await controller.getInvoice(ctx);
 
       expectProblemResponse(ctx, {
@@ -1005,7 +1076,10 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
           throw new PaymosConfigurationError(configCanary);
         }),
       });
-      const ctx = createMockCtx({ request: { body: { amount: "10.00", currency: "USD" } } });
+      const ctx = createMockCtx({
+        state: { user: { id: "user-1" } },
+        request: { body: { amount: "10.00", currency: "USD" } },
+      });
       await controller.createInvoice(ctx);
       expectProblemResponse(ctx, {
         status: 500,
@@ -1025,7 +1099,10 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
           throw new PaymosApiError(409, apiCanary, JSON.stringify({ detail: apiCanary }));
         }),
       });
-      const ctx = createMockCtx({ params: { id: "inv_canary" } });
+      const ctx = createMockCtx({
+        state: { user: { id: "user-1" } },
+        params: { id: "inv_canary" },
+      });
       await controller.getInvoice(ctx);
       expectProblemResponse(ctx, {
         status: 409,
@@ -1045,7 +1122,10 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
           throw new Error(unexpectedCanary);
         }),
       });
-      const ctx = createMockCtx({ params: { id: "inv_boom" } });
+      const ctx = createMockCtx({
+        state: { user: { id: "user-1" } },
+        params: { id: "inv_boom" },
+      });
       await controller.getInvoice(ctx);
       expectProblemResponse(ctx, {
         status: 500,
@@ -1068,7 +1148,10 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
       const controller = strapi
         .plugin("paymos")
         .controller<ReturnType<typeof createPaymosController>>("paymos");
-      const ctx = createMockCtx({ params: { id: "inv_net" } });
+      const ctx = createMockCtx({
+        state: { user: { id: "user-1" } },
+        params: { id: "inv_net" },
+      });
       await controller.getInvoice(ctx);
       expectProblemResponse(ctx, {
         status: 502,
@@ -1665,7 +1748,10 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
       .controller<ReturnType<typeof createPaymosController>>("paymos");
 
     for (const dotId of [".", ".."]) {
-      const ctx = createMockCtx({ params: { id: dotId } });
+      const ctx = createMockCtx({
+        state: { user: { id: "user-1" } },
+        params: { id: dotId },
+      });
       await controller.getInvoice(ctx);
       expectProblemResponse(ctx, {
         status: 400,
@@ -1674,5 +1760,462 @@ describe("Strapi v5 plugin config, routes, service, and controller", () => {
       });
     }
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects anonymous requests to createInvoice and getInvoice with 401 authentication_required without hitting Paymos API", async () => {
+    const fetchMock = vi.fn();
+    const { strapi } = createMockStrapi({
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    const controller = strapi
+      .plugin("paymos")
+      .controller<ReturnType<typeof createPaymosController>>("paymos");
+
+    const anonymousStates: Array<StrapiRequestContext["state"]> = [
+      undefined,
+      {},
+      { user: null },
+      { user: {} },
+      { user: { id: "" } },
+      { user: { id: "   " } },
+      { user: { id: Number.NaN } },
+      { auth: { strategy: { name: "api-token" }, credentials: { id: 99, isAdmin: false } } },
+    ];
+
+    for (const state of anonymousStates) {
+      const createCtx = createMockCtx({
+        state,
+        request: { body: { amount: "20.00", currency: "USD" } },
+      });
+      await controller.createInvoice(createCtx);
+      expectProblemResponse(createCtx, {
+        status: 401,
+        title: "Unauthorized",
+        code: "authentication_required",
+      });
+
+      const getCtx = createMockCtx({
+        state,
+        params: { id: "inv_1" },
+      });
+      await controller.getInvoice(getCtx);
+      expectProblemResponse(getCtx, {
+        status: 401,
+        title: "Unauthorized",
+        code: "authentication_required",
+      });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("enforces invoice ownership on getInvoice (403 IDOR, owner 200, admin 200, opt-in allowCrossUserInvoiceAccess)", async () => {
+    const invoiceById: Record<string, Record<string, unknown>> = {
+      inv_user_b: {
+        invoice_id: "inv_user_b",
+        project_id: "prj_1",
+        status: "paid",
+        is_final: true,
+        is_test: true,
+        payment_url: "https://pay.paymos.io/i/inv_user_b",
+        order: { external_id: "u_42_ord1", client_id: "42", amount: "50.00", currency: "USD" },
+        created_at: 1700000000,
+        updated_at: 1700000000,
+      },
+      inv_unowned: {
+        invoice_id: "inv_unowned",
+        project_id: "prj_1",
+        status: "paid",
+        is_final: true,
+        is_test: true,
+        payment_url: "https://pay.paymos.io/i/inv_unowned",
+        order: { external_id: "legacy_ord1", amount: "10.00", currency: "USD" },
+        created_at: 1700000000,
+        updated_at: 1700000000,
+      },
+    };
+
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const id = String(input).split("/").pop() ?? "";
+      return new Response(JSON.stringify(invoiceById[id] ?? invoiceById.inv_user_b), {
+        status: 200,
+      });
+    });
+
+    const { strapi } = createMockStrapi({
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      clock: () => 1700000000 * 1000,
+    });
+    const controller = strapi
+      .plugin("paymos")
+      .controller<ReturnType<typeof createPaymosController>>("paymos");
+
+    // 1. Non-admin User A (id: 7) reading User B's invoice (client_id: "42") -> 403 forbidden_invoice_access
+    const idorCtx = createMockCtx({
+      state: { user: { id: 7, role: { type: "authenticated" } } },
+      params: { id: "inv_user_b" },
+    });
+    await controller.getInvoice(idorCtx);
+    expectProblemResponse(idorCtx, {
+      status: 403,
+      title: "Forbidden",
+      code: "forbidden_invoice_access",
+      forbiddenCanaries: ["inv_user_b", "u_42_ord1"],
+    });
+
+    // 2. Non-admin reading unowned invoice (no client_id) -> 403 fail-closed
+    const unownedCtx = createMockCtx({
+      state: { user: { id: 7 } },
+      params: { id: "inv_unowned" },
+    });
+    await controller.getInvoice(unownedCtx);
+    expectProblemResponse(unownedCtx, {
+      status: 403,
+      title: "Forbidden",
+      code: "forbidden_invoice_access",
+    });
+
+    // 3. Owner with numeric user.id: 42 matching string client_id: "42" -> 200
+    const ownerCtx = createMockCtx({
+      state: { user: { id: 42 } },
+      params: { id: "inv_user_b" },
+    });
+    await controller.getInvoice(ownerCtx);
+    expect(ownerCtx.getResult().status).toBe(200);
+    expect((ownerCtx.getResult().body as { invoice_id: string }).invoice_id).toBe("inv_user_b");
+
+    // 4. All Strapi admin contexts can read User B's invoice -> 200
+    const adminStates: Array<NonNullable<StrapiRequestContext["state"]>> = [
+      { user: { id: 1, isAdmin: true } },
+      { auth: { strategy: { name: "admin" } } },
+      { auth: { credentials: { id: 1, isAdmin: true } } },
+      { user: { id: 9, role: { type: "admin" } } },
+      { user: { id: 9, role: { type: "strapi-super-admin" } } },
+      { user: { id: 9, role: { code: "strapi-super-admin" } } },
+    ];
+    for (const adminState of adminStates) {
+      const adminCtx = createMockCtx({
+        state: adminState,
+        params: { id: "inv_user_b" },
+      });
+      await controller.getInvoice(adminCtx);
+      expect(adminCtx.getResult().status).toBe(200);
+    }
+
+    // 5. Opt-in allowCrossUserInvoiceAccess: true -> non-admin can read User B's invoice
+    const { strapi: optInStrapi } = createMockStrapi({
+      allowCrossUserInvoiceAccess: true,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      clock: () => 1700000000 * 1000,
+    });
+    const optInController = optInStrapi
+      .plugin("paymos")
+      .controller<ReturnType<typeof createPaymosController>>("paymos");
+    const optInCtx = createMockCtx({
+      state: { user: { id: 7 } },
+      params: { id: "inv_user_b" },
+    });
+    await optInController.getInvoice(optInCtx);
+    expect(optInCtx.getResult().status).toBe(200);
+  });
+
+  it("locks projectId, clientId, customerFeePercent, defaultNetwork, strips fiat network, and scopes externalOrderId for non-admins on createInvoice", async () => {
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      sentBodies.push(parsed);
+      return new Response(
+        JSON.stringify({
+          invoice_id: "inv_locked_1",
+          project_id: parsed.project_id,
+          status: "awaiting_client",
+          is_final: false,
+          is_test: true,
+          payment_url: "https://pay.paymos.io/i/inv_locked_1",
+          order: {
+            external_id: parsed.external_order_id,
+            client_id: parsed.client_id,
+            amount: parsed.amount,
+            currency: parsed.currency,
+          },
+          created_at: 1700000000,
+          updated_at: 1700000000,
+        }),
+        { status: 201 },
+      );
+    });
+
+    const { strapi } = createMockStrapi({
+      projectId: "prj_locked",
+      defaultNetwork: "TRC20",
+      customerFeePercent: 50,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      clock: () => 1700000000 * 1000,
+    });
+    const controller = strapi
+      .plugin("paymos")
+      .controller<ReturnType<typeof createPaymosController>>("paymos");
+    const userState = { user: { id: 42 } };
+
+    // 1. Mismatched projectId / project_id / dual-key smuggling -> 403 forbidden_project_id
+    for (const badBody of [
+      { amount: "10.00", currency: "USD", projectId: "prj_evil" },
+      { amount: "10.00", currency: "USD", project_id: "prj_evil" },
+      { amount: "10.00", currency: "USD", projectId: "prj_locked", project_id: "prj_evil" },
+    ]) {
+      const ctx = createMockCtx({ state: userState, request: { body: badBody } });
+      await controller.createInvoice(ctx);
+      expectProblemResponse(ctx, {
+        status: 403,
+        title: "Forbidden",
+        code: "forbidden_project_id",
+      });
+    }
+
+    // 2. Foreign clientId / client_id / dual-key smuggling -> 403 forbidden_client_id
+    for (const badBody of [
+      { amount: "10.00", currency: "USD", clientId: "99" },
+      { amount: "10.00", currency: "USD", client_id: "99" },
+      { amount: "10.00", currency: "USD", clientId: "42", client_id: "99" },
+    ]) {
+      const ctx = createMockCtx({ state: userState, request: { body: badBody } });
+      await controller.createInvoice(ctx);
+      expectProblemResponse(ctx, {
+        status: 403,
+        title: "Forbidden",
+        code: "forbidden_client_id",
+      });
+    }
+
+    // 3. Mismatched or nullified customerFeePercent / customer_fee_percent -> 403 forbidden_customer_fee_percent
+    for (const badBody of [
+      { amount: "10.00", currency: "USD", customerFeePercent: 0 },
+      { amount: "10.00", currency: "USD", customer_fee_percent: 100 },
+      { amount: "10.00", currency: "USD", customerFeePercent: null },
+      { amount: "10.00", currency: "USD", customerFeePercent: 50, customer_fee_percent: 0 },
+    ]) {
+      const ctx = createMockCtx({ state: userState, request: { body: badBody } });
+      await controller.createInvoice(ctx);
+      expectProblemResponse(ctx, {
+        status: 403,
+        title: "Forbidden",
+        code: "forbidden_customer_fee_percent",
+      });
+    }
+
+    // 4. Mismatched network on crypto currency -> 403 forbidden_network
+    const badNetCtx = createMockCtx({
+      state: userState,
+      request: { body: { amount: "10.00", currency: "USDT", network: "ERC20" } },
+    });
+    await controller.createInvoice(badNetCtx);
+    expectProblemResponse(badNetCtx, {
+      status: 403,
+      title: "Forbidden",
+      code: "forbidden_network",
+    });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 5. Fiat currency strips caller network & configured defaultNetwork, applies locked projectId/clientId/customerFeePercent, scopes externalOrderId
+    const fiatCtx = createMockCtx({
+      state: userState,
+      request: {
+        body: {
+          amount: "25.00",
+          currency: "USD",
+          projectId: "prj_locked",
+          clientId: "42",
+          customerFeePercent: 50,
+          network: "ERC20",
+          externalOrderId: "order-1",
+        },
+      },
+    });
+    await controller.createInvoice(fiatCtx);
+    expect(fiatCtx.getResult().status).toBe(201);
+    expect(sentBodies.at(-1)).toEqual({
+      project_id: "prj_locked",
+      amount: "25.00",
+      currency: "USD",
+      external_order_id: "u_42_order-1",
+      client_id: "42",
+      customer_fee_percent: 50,
+    });
+
+    // 6. Crypto currency receives configured defaultNetwork; already-prefixed externalOrderId is not double-prefixed
+    const cryptoCtx = createMockCtx({
+      state: userState,
+      request: {
+        body: {
+          amount: "30.00",
+          currency: "usdc",
+          externalOrderId: "u_42_prefixed",
+        },
+      },
+    });
+    await controller.createInvoice(cryptoCtx);
+    expect(cryptoCtx.getResult().status).toBe(201);
+    expect(sentBodies.at(-1)).toEqual({
+      project_id: "prj_locked",
+      amount: "30.00",
+      currency: "USDC",
+      external_order_id: "u_42_prefixed",
+      network: "TRC20",
+      client_id: "42",
+      customer_fee_percent: 50,
+    });
+
+    // 7. Long externalOrderId is prefixed and safely truncated to 128 chars; another user's prefix is isolated
+    const longCtx = createMockCtx({
+      state: userState,
+      request: {
+        body: {
+          amount: "12.00",
+          currency: "XAUT",
+          network: "trc20",
+          externalOrderId: "u_99_" + "a".repeat(140),
+        },
+      },
+    });
+    await controller.createInvoice(longCtx);
+    expect(longCtx.getResult().status).toBe(201);
+    const longSent = sentBodies.at(-1)!;
+    expect(String(longSent.external_order_id).startsWith("u_42_u_99_")).toBe(true);
+    expect(String(longSent.external_order_id).length).toBe(128);
+    expect(longSent.network).toBe("TRC20");
+
+    // 8. Admin can override projectId, clientId, customerFeePercent, network (on crypto), and externalOrderId
+    const adminCtx = createMockCtx({
+      state: { user: { id: 1, isAdmin: true } },
+      request: {
+        body: {
+          amount: "100.00",
+          currency: "USDT",
+          projectId: "prj_admin",
+          clientId: "customer-99",
+          customerFeePercent: 0,
+          network: "ERC20",
+          externalOrderId: "admin-ord-1",
+        },
+      },
+    });
+    await controller.createInvoice(adminCtx);
+    expect(adminCtx.getResult().status).toBe(201);
+    expect(sentBodies.at(-1)).toEqual({
+      project_id: "prj_admin",
+      amount: "100.00",
+      currency: "USDT",
+      external_order_id: "admin-ord-1",
+      network: "ERC20",
+      client_id: "customer-99",
+      customer_fee_percent: 0,
+    });
+
+    // 9. When customerFeePercent is unconfigured (undefined), non-admin cannot inject any customerFeePercent
+    const { strapi: noFeeStrapi } = createMockStrapi({
+      projectId: "prj_locked",
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      clock: () => 1700000000 * 1000,
+    });
+    const noFeeController = noFeeStrapi
+      .plugin("paymos")
+      .controller<ReturnType<typeof createPaymosController>>("paymos");
+    const injectFeeCtx = createMockCtx({
+      state: userState,
+      request: { body: { amount: "10.00", currency: "USD", customer_fee_percent: 0 } },
+    });
+    await noFeeController.createInvoice(injectFeeCtx);
+    expectProblemResponse(injectFeeCtx, {
+      status: 403,
+      title: "Forbidden",
+      code: "forbidden_customer_fee_percent",
+    });
+
+    // 10. Opt-in allowClientIdOverride: true lets non-admin override clientId while keeping projectId lock
+    const { strapi: overrideStrapi } = createMockStrapi({
+      projectId: "prj_locked",
+      allowClientIdOverride: true,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      clock: () => 1700000000 * 1000,
+    });
+    const overrideController = overrideStrapi
+      .plugin("paymos")
+      .controller<ReturnType<typeof createPaymosController>>("paymos");
+    const overrideCtx = createMockCtx({
+      state: userState,
+      request: {
+        body: { amount: "15.00", currency: "USD", clientId: "cust-77", externalOrderId: "o1" },
+      },
+    });
+    await overrideController.createInvoice(overrideCtx);
+    expect(overrideCtx.getResult().status).toBe(201);
+    expect(sentBodies.at(-1)).toMatchObject({
+      project_id: "prj_locked",
+      client_id: "cust-77",
+      external_order_id: "u_42_o1",
+    });
+  });
+
+  it("service.createInvoice honors configured defaultNetwork (crypto only) and customerFeePercent", async () => {
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      sentBodies.push(parsed);
+      return new Response(
+        JSON.stringify({
+          invoice_id: "inv_svc_1",
+          project_id: parsed.project_id,
+          status: "awaiting_client",
+          is_final: false,
+          is_test: true,
+          payment_url: "https://pay.paymos.io/i/inv_svc_1",
+          order: {
+            external_id: parsed.external_order_id,
+            amount: parsed.amount,
+            currency: parsed.currency,
+          },
+          created_at: 1700000000,
+          updated_at: 1700000000,
+        }),
+        { status: 201 },
+      );
+    });
+
+    const { strapi } = createMockStrapi({
+      projectId: "prj_svc",
+      defaultNetwork: "POLYGON",
+      customerFeePercent: 25,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      clock: () => 1700000000 * 1000,
+    });
+    const service = strapi.plugin("paymos").service<ReturnType<typeof createPaymosService>>("paymos");
+
+    await service.createInvoice({
+      amount: "10.00",
+      currency: "USDT",
+      externalOrderId: "svc-crypto-1",
+    });
+    expect(sentBodies.at(-1)).toEqual({
+      project_id: "prj_svc",
+      amount: "10.00",
+      currency: "USDT",
+      external_order_id: "svc-crypto-1",
+      network: "POLYGON",
+      customer_fee_percent: 25,
+    });
+
+    await service.createInvoice({
+      amount: "10.00",
+      currency: "USD",
+      network: "ERC20",
+      externalOrderId: "svc-fiat-1",
+    });
+    expect(sentBodies.at(-1)).toEqual({
+      project_id: "prj_svc",
+      amount: "10.00",
+      currency: "USD",
+      external_order_id: "svc-fiat-1",
+      customer_fee_percent: 25,
+    });
   });
 });

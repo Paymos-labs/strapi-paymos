@@ -3,6 +3,7 @@ import {
   DEFAULT_TIMEOUT_MS,
   DEFAULT_WEBHOOK_TOLERANCE_SECONDS,
   PaymosClient,
+  SUPPORTED_ASSETS,
   type SignWebhookOptions,
   type VerifyWebhookOptions,
 } from "../client";
@@ -51,6 +52,12 @@ export function resolvePluginConfig(strapi: StrapiInstance): PaymosPluginConfig 
         baseUrl: pluginHandle.config<string>("baseUrl"),
         webhookToleranceSeconds: pluginHandle.config<number>("webhookToleranceSeconds"),
         timeoutMs: pluginHandle.config<number>("timeoutMs"),
+        defaultNetwork: pluginHandle.config<string | undefined>("defaultNetwork"),
+        customerFeePercent: pluginHandle.config<number | undefined>("customerFeePercent"),
+        allowClientIdOverride: pluginHandle.config<boolean | undefined>("allowClientIdOverride"),
+        allowCrossUserInvoiceAccess: pluginHandle.config<boolean | undefined>(
+          "allowCrossUserInvoiceAccess",
+        ),
         fetchImpl: pluginHandle.config<typeof globalThis.fetch>("fetchImpl"),
         clock: pluginHandle.config<() => number>("clock"),
         onWebhookEvent: pluginHandle.config<PaymosPluginConfig["onWebhookEvent"]>("onWebhookEvent"),
@@ -67,6 +74,12 @@ export function resolvePluginConfig(strapi: StrapiInstance): PaymosPluginConfig 
     webhookToleranceSeconds:
       configured?.webhookToleranceSeconds ?? DEFAULT_WEBHOOK_TOLERANCE_SECONDS,
     timeoutMs: configured?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    defaultNetwork: configured?.defaultNetwork ?? defaults.defaultNetwork,
+    customerFeePercent: configured?.customerFeePercent ?? defaults.customerFeePercent,
+    allowClientIdOverride:
+      configured?.allowClientIdOverride ?? defaults.allowClientIdOverride ?? false,
+    allowCrossUserInvoiceAccess:
+      configured?.allowCrossUserInvoiceAccess ?? defaults.allowCrossUserInvoiceAccess ?? false,
     fetchImpl: configured?.fetchImpl,
     clock: configured?.clock,
     onWebhookEvent: configured?.onWebhookEvent,
@@ -97,10 +110,39 @@ export function createPaymosService({ strapi }: { strapi: StrapiInstance }): Pay
 
     createInvoice(input: CreateInvoiceInput): Promise<PaymosInvoice> {
       const cfg = getConfig();
-      const projectId = input.project_id ?? input.projectId ?? cfg.projectId;
+      const inputProjectId =
+        typeof input.project_id === "string" && input.project_id.trim() !== ""
+          ? input.project_id.trim()
+          : typeof input.projectId === "string" && input.projectId.trim() !== ""
+            ? input.projectId.trim()
+            : undefined;
+      const projectId = inputProjectId ?? cfg.projectId;
+
+      const currency = (input.currency ?? "").trim().toUpperCase();
+      const isCrypto = (SUPPORTED_ASSETS as readonly string[]).includes(currency);
+      const rawNetwork =
+        typeof input.network === "string" && input.network.trim() !== ""
+          ? input.network.trim().toUpperCase()
+          : undefined;
+      const configuredDefaultNetwork =
+        typeof cfg.defaultNetwork === "string" && cfg.defaultNetwork.trim() !== ""
+          ? cfg.defaultNetwork.trim().toUpperCase()
+          : undefined;
+      const network = isCrypto
+        ? input.network === null
+          ? null
+          : (rawNetwork ?? configuredDefaultNetwork)
+        : undefined;
+
+      const rawCustomerFeePercent = input.customer_fee_percent ?? input.customerFeePercent;
+      const customerFeePercent =
+        rawCustomerFeePercent !== undefined ? rawCustomerFeePercent : cfg.customerFeePercent;
+
       return getClient().createInvoice({
         ...input,
         project_id: projectId,
+        network,
+        customer_fee_percent: customerFeePercent,
       });
     },
 

@@ -204,6 +204,10 @@ export interface PaymosPluginConfig {
   baseUrl: string;
   webhookToleranceSeconds: number;
   timeoutMs: number;
+  defaultNetwork?: string;
+  customerFeePercent?: number;
+  allowClientIdOverride?: boolean;
+  allowCrossUserInvoiceAccess?: boolean;
   fetchImpl?: typeof globalThis.fetch;
   clock?: () => number;
   onWebhookEvent?: (
@@ -238,9 +242,34 @@ export interface StrapiInstance {
   plugin(name: string): StrapiPluginHandle;
 }
 
+export interface StrapiAuthUser {
+  id?: string | number;
+  isAdmin?: boolean;
+  role?: {
+    type?: string;
+    code?: string;
+  } | null;
+}
+
+export interface StrapiAuthState {
+  strategy?: {
+    name?: string;
+  } | null;
+  credentials?: {
+    id?: string | number;
+    isAdmin?: boolean;
+  } | null;
+}
+
+export interface StrapiRequestState {
+  user?: StrapiAuthUser | null;
+  auth?: StrapiAuthState | null;
+}
+
 export interface StrapiRequestContext {
   params?: Record<string, string | undefined>;
   query?: Record<string, string | string[] | undefined>;
+  state?: StrapiRequestState;
   request: {
     body?: unknown;
     rawBody?: string | Buffer;

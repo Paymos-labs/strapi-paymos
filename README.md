@@ -41,6 +41,13 @@ PAYMOS_PROJECT_ID=prj_...
 PAYMOS_WEBHOOK_SECRET=whsec_...
 # Optional (defaults to https://api.paymos.io for both Sandbox and Production)
 PAYMOS_BASE_URL=https://api.paymos.io
+# Optional: lock non-admin crypto invoices (USDT, USDC, USD1, DAI, XAUT) to a single network
+PAYMOS_DEFAULT_NETWORK=TRC20
+# Optional: server-pinned customer fee share (0..100)
+PAYMOS_CUSTOMER_FEE_PERCENT=0
+# Optional opt-in overrides (default: false — keep disabled unless explicitly needed)
+PAYMOS_ALLOW_CLIENT_ID_OVERRIDE=false
+PAYMOS_ALLOW_CROSS_USER_INVOICE_ACCESS=false
 ```
 
 ### 2. Enable Raw Body Parsing for Webhooks (`config/middlewares.ts`)
@@ -80,6 +87,10 @@ export default ({ env }) => ({
       webhookSecret: env("PAYMOS_WEBHOOK_SECRET", ""),
       baseUrl: env("PAYMOS_BASE_URL", "https://api.paymos.io"),
       webhookToleranceSeconds: 300,
+      defaultNetwork: env("PAYMOS_DEFAULT_NETWORK", "") || undefined,
+      customerFeePercent: undefined, // optional number (0..100)
+      allowClientIdOverride: false,
+      allowCrossUserInvoiceAccess: false,
       async onWebhookEvent(event, { strapi }) {
         if (event.event_type === "invoice.paid" || event.event_type === "invoice.paid_over") {
           strapi.log.info(`Order paid for invoice ${String(event.data.invoice_id)}`);
@@ -91,17 +102,28 @@ export default ({ env }) => ({
 });
 ```
 
-## Content API Endpoints
+## Content API Endpoints & Security Model
 
 Strapi mounts this plugin's Content API routes under `/api/paymos`:
 
 | Method | Path | Auth | Description |
 | --- | --- | --- | --- |
-| `POST` | `/api/paymos/invoices` | Required (Strapi Content API auth) | Create a hosted Paymos invoice (`amount`, `currency`, optional `externalOrderId`, `projectId`, `network`, `products`). |
-| `GET` | `/api/paymos/invoices/:id` | Required (Strapi Content API auth) | Retrieve live invoice status and payment details from Paymos. |
+| `POST` | `/api/paymos/invoices` | Required (authenticated user or admin) | Create a hosted Paymos invoice (`amount`, `currency`, optional `externalOrderId`, `network`, `products`). |
+| `GET` | `/api/paymos/invoices/:id` | Required (invoice owner or admin) | Retrieve live invoice status and payment details from Paymos. |
 | `POST` | `/api/paymos/webhook` | Public (`auth: false`, HMAC verified) | Receive and strictly verify Paymos webhooks using `X-Webhook-Signature` and `Symbol.for('unparsedBody')`. |
 
-Configure permissions for `createInvoice` and `getInvoice` in Strapi's Users & Permissions roles or API Token scopes. Do **not** disable authentication on invoice endpoints in production.
+Configure permissions for `createInvoice` and `getInvoice` in Strapi's Users & Permissions roles or admin scopes. Do **not** disable authentication on invoice endpoints in production.
+
+### Built-In Defense-in-Depth Enforcement
+
+- **Fail-closed authentication (`401 authentication_required`)**: Both `POST /api/paymos/invoices` and `GET /api/paymos/invoices/:id` verify an authenticated user (`ctx.state.user.id`) or admin context (`user.isAdmin`, `auth.strategy.name === "admin"`, `auth.credentials.isAdmin`, or `admin` / `strapi-super-admin` role) before touching the Paymos API.
+- **Invoice ownership enforcement (`403 forbidden_invoice_access`)**: `GET /api/paymos/invoices/:id` verifies that `invoice.order.client_id === String(ctx.state.user.id)` unless the caller is an admin or `allowCrossUserInvoiceAccess: true` is explicitly configured.
+- **Server-pinned parameters for non-admin callers (`403`)**:
+  - `projectId` / `project_id` is locked to `config.projectId` (`403 forbidden_project_id` on mismatch).
+  - `clientId` / `client_id` is bound to `String(ctx.state.user.id)` (`403 forbidden_client_id` on mismatch unless `allowClientIdOverride: true`).
+  - `customerFeePercent` / `customer_fee_percent` is locked to `config.customerFeePercent` (`403 forbidden_customer_fee_percent` on mismatch).
+  - `network` is stripped for fiat currencies and locked to `config.defaultNetwork` when configured on crypto currencies (`USDT`, `USDC`, `USD1`, `DAI`, `XAUT`; `403 forbidden_network` on mismatch).
+  - `externalOrderId` / `external_order_id` is automatically scoped with `u_<userId>_` (truncated to 128 characters) to prevent cross-user order collisions.
 
 ### Error Responses (RFC 9457)
 

@@ -23,6 +23,11 @@ function readEnv(
 export function createDefaultConfig({
   env,
 }: { env?: StrapiEnvHelper } = {}): PaymosPluginConfig {
+  const rawDefaultNetwork = readEnv(env, "PAYMOS_DEFAULT_NETWORK", "").trim();
+  const rawCustomerFeePercent = readEnv(env, "PAYMOS_CUSTOMER_FEE_PERCENT", "").trim();
+  const customerFeePercent =
+    rawCustomerFeePercent !== "" ? Number(rawCustomerFeePercent) : undefined;
+
   return {
     apiKey: readEnv(env, "PAYMOS_API_KEY", ""),
     apiSecret: readEnv(env, "PAYMOS_API_SECRET", ""),
@@ -31,6 +36,11 @@ export function createDefaultConfig({
     baseUrl: readEnv(env, "PAYMOS_BASE_URL", DEFAULT_PAYMOS_BASE_URL) || DEFAULT_PAYMOS_BASE_URL,
     webhookToleranceSeconds: DEFAULT_WEBHOOK_TOLERANCE_SECONDS,
     timeoutMs: DEFAULT_TIMEOUT_MS,
+    defaultNetwork: rawDefaultNetwork || undefined,
+    customerFeePercent,
+    allowClientIdOverride: readEnv(env, "PAYMOS_ALLOW_CLIENT_ID_OVERRIDE", "").trim() === "true",
+    allowCrossUserInvoiceAccess:
+      readEnv(env, "PAYMOS_ALLOW_CROSS_USER_INVOICE_ACCESS", "").trim() === "true",
   };
 }
 
@@ -41,7 +51,14 @@ export function validateConfig(rawConfig: unknown): void {
 
   const cfg = rawConfig as Partial<PaymosPluginConfig>;
 
-  for (const field of ["apiKey", "apiSecret", "projectId", "webhookSecret", "baseUrl"] as const) {
+  for (const field of [
+    "apiKey",
+    "apiSecret",
+    "projectId",
+    "webhookSecret",
+    "baseUrl",
+    "defaultNetwork",
+  ] as const) {
     const val = cfg[field];
     if (val !== undefined && typeof val !== "string") {
       throw new PaymosConfigurationError(`Paymos config "${field}" must be a string.`);
@@ -99,6 +116,37 @@ export function validateConfig(rawConfig: unknown): void {
         'Paymos config "timeoutMs" must be a positive integer.',
       );
     }
+  }
+
+  if (cfg.customerFeePercent !== undefined) {
+    if (
+      typeof cfg.customerFeePercent !== "number" ||
+      !Number.isFinite(cfg.customerFeePercent) ||
+      cfg.customerFeePercent < 0 ||
+      cfg.customerFeePercent > 100
+    ) {
+      throw new PaymosConfigurationError(
+        'Paymos config "customerFeePercent" must be a finite number between 0 and 100.',
+      );
+    }
+  }
+
+  if (
+    cfg.allowClientIdOverride !== undefined &&
+    typeof cfg.allowClientIdOverride !== "boolean"
+  ) {
+    throw new PaymosConfigurationError(
+      'Paymos config "allowClientIdOverride" must be a boolean.',
+    );
+  }
+
+  if (
+    cfg.allowCrossUserInvoiceAccess !== undefined &&
+    typeof cfg.allowCrossUserInvoiceAccess !== "boolean"
+  ) {
+    throw new PaymosConfigurationError(
+      'Paymos config "allowCrossUserInvoiceAccess" must be a boolean.',
+    );
   }
 
   if (cfg.onWebhookEvent !== undefined && typeof cfg.onWebhookEvent !== "function") {

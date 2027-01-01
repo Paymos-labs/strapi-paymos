@@ -4,6 +4,7 @@ import {
   PaymosConfigurationError,
   PaymosError,
   PaymosWebhookError,
+  SUPPORTED_ASSETS,
   classifyApiKeyEnvironment,
 } from "../client";
 import type { PaymosService } from "../services/paymos";
@@ -388,8 +389,67 @@ function validateProductsInput(
   return { ok: true, products: rawProducts as CreateInvoiceInput["products"] };
 }
 
+const MAX_EXTERNAL_ORDER_ID_LENGTH = 128;
+const ADMIN_ROLE_IDENTIFIERS = new Set(["admin", "strapi-super-admin"]);
+
+interface CallerIdentity {
+  authenticated: boolean;
+  isAdmin: boolean;
+  userId: string;
+}
+
+function resolveCallerIdentity(ctx: StrapiRequestContext): CallerIdentity {
+  const user = ctx.state?.user;
+  const auth = ctx.state?.auth;
+
+  const rawUserId = user?.id;
+  const userId =
+    typeof rawUserId === "string"
+      ? rawUserId.trim()
+      : typeof rawUserId === "number" && Number.isFinite(rawUserId)
+        ? String(rawUserId)
+        : "";
+
+  const roleType = typeof user?.role?.type === "string" ? user.role.type.trim().toLowerCase() : "";
+  const roleCode = typeof user?.role?.code === "string" ? user.role.code.trim().toLowerCase() : "";
+  const strategyName =
+    typeof auth?.strategy?.name === "string" ? auth.strategy.name.trim().toLowerCase() : "";
+
+  const isAdmin =
+    user?.isAdmin === true ||
+    auth?.credentials?.isAdmin === true ||
+    strategyName === "admin" ||
+    ADMIN_ROLE_IDENTIFIERS.has(roleType) ||
+    ADMIN_ROLE_IDENTIFIERS.has(roleCode);
+
+  const authenticated = isAdmin || userId.length > 0;
+
+  return { authenticated, isAdmin, userId };
+}
+
 function generateExternalOrderId(): string {
   return `strapi_${Date.now()}_${randomBytes(6).toString("hex")}`;
+}
+
+function scopeUserExternalOrderId(userId: string, providedExternalOrderId: string): string {
+  const prefix = `u_${userId}_`;
+  const candidate = providedExternalOrderId || generateExternalOrderId();
+  const scoped = candidate.startsWith(prefix) ? candidate : `${prefix}${candidate}`;
+  return scoped.slice(0, MAX_EXTERNAL_ORDER_ID_LENGTH);
+}
+
+function extractNonEmptyStrings(values: unknown[]): string[] {
+  const result: string[] = [];
+  for (const val of values) {
+    if (val === undefined || val === null) {
+      continue;
+    }
+    const trimmed = typeof val === "string" ? val.trim() : String(val).trim();
+    if (trimmed !== "") {
+      result.push(trimmed);
+    }
+  }
+  return result;
 }
 
 export function createPaymosController({ strapi }: { strapi: StrapiInstance }): PaymosController {
@@ -397,6 +457,16 @@ export function createPaymosController({ strapi }: { strapi: StrapiInstance }): 
 
   return {
     async createInvoice(ctx: StrapiRequestContext): Promise<unknown> {
+      const caller = resolveCallerIdentity(ctx);
+      if (!caller.authenticated) {
+        return respondProblem(
+          ctx,
+          401,
+          "authentication_required",
+          "Authentication is required to create an invoice.",
+        );
+      }
+
       const raw = ctx.request?.body;
       if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
         return respondProblem(
@@ -432,54 +502,141 @@ export function createPaymosController({ strapi }: { strapi: StrapiInstance }): 
           ? body.currency.trim().toUpperCase()
           : "USD";
 
-      const rawExternalOrderId = body.externalOrderId ?? body.external_order_id;
-      const externalOrderId =
-        typeof rawExternalOrderId === "string" && rawExternalOrderId.trim() !== ""
-          ? rawExternalOrderId.trim()
-          : generateExternalOrderId();
-
-      const rawProjectId = body.projectId ?? body.project_id;
-      const projectId =
-        typeof rawProjectId === "string" && rawProjectId.trim() !== ""
-          ? rawProjectId.trim()
-          : undefined;
-
-      const rawNetwork = body.network;
-      const network =
-        typeof rawNetwork === "string" && rawNetwork.trim() !== ""
-          ? rawNetwork.trim()
-          : undefined;
-
-      const rawClientId = body.clientId ?? body.client_id;
-      const clientId =
-        typeof rawClientId === "string" && rawClientId.trim() !== ""
-          ? rawClientId.trim()
-          : undefined;
-
-      const rawCustomerFeePercent = body.customerFeePercent ?? body.customer_fee_percent;
-      const customerFeePercent =
-        typeof rawCustomerFeePercent === "number" && Number.isFinite(rawCustomerFeePercent)
-          ? rawCustomerFeePercent
-          : undefined;
-
       const validatedProducts = validateProductsInput(body.products);
       if (!validatedProducts.ok) {
         return respondProblem(ctx, 400, "invalid_products", validatedProducts.detail);
       }
 
-      const input: CreateInvoiceInput = {
-        projectId,
-        amount,
-        currency,
-        externalOrderId,
-        network,
-        clientId,
-        customerFeePercent,
-        products: validatedProducts.products,
-      };
-
       try {
-        const invoice = await getService().createInvoice(input);
+        const service = getService();
+        const cfg = service.getConfig();
+
+        const configuredProjectId = (cfg.projectId ?? "").trim();
+        const providedProjectIds = extractNonEmptyStrings([body.projectId, body.project_id]);
+        let projectId: string | undefined;
+        if (caller.isAdmin) {
+          projectId = providedProjectIds[0] ?? (configuredProjectId || undefined);
+        } else {
+          for (const candidate of providedProjectIds) {
+            if (candidate !== configuredProjectId) {
+              return respondProblem(
+                ctx,
+                403,
+                "forbidden_project_id",
+                "Non-admin callers cannot override projectId.",
+              );
+            }
+          }
+          projectId = configuredProjectId || undefined;
+        }
+
+        const providedClientIds = extractNonEmptyStrings([body.clientId, body.client_id]);
+        let clientId: string | undefined;
+        if (caller.isAdmin) {
+          clientId = providedClientIds[0];
+        } else if (cfg.allowClientIdOverride === true) {
+          clientId = providedClientIds[0] ?? caller.userId;
+        } else {
+          for (const candidate of providedClientIds) {
+            if (candidate !== caller.userId) {
+              return respondProblem(
+                ctx,
+                403,
+                "forbidden_client_id",
+                "Non-admin callers cannot override clientId.",
+              );
+            }
+          }
+          clientId = caller.userId;
+        }
+
+        let customerFeePercent: number | undefined;
+        if (caller.isAdmin) {
+          const rawCustomerFeePercent = body.customerFeePercent ?? body.customer_fee_percent;
+          customerFeePercent =
+            typeof rawCustomerFeePercent === "number" && Number.isFinite(rawCustomerFeePercent)
+              ? rawCustomerFeePercent
+              : cfg.customerFeePercent;
+        } else {
+          for (const rawFee of [body.customerFeePercent, body.customer_fee_percent]) {
+            if (rawFee === undefined) {
+              continue;
+            }
+            if (rawFee === null && cfg.customerFeePercent === undefined) {
+              continue;
+            }
+            if (
+              typeof rawFee !== "number" ||
+              !Number.isFinite(rawFee) ||
+              cfg.customerFeePercent === undefined ||
+              rawFee !== cfg.customerFeePercent
+            ) {
+              return respondProblem(
+                ctx,
+                403,
+                "forbidden_customer_fee_percent",
+                "Non-admin callers cannot override customerFeePercent.",
+              );
+            }
+          }
+          customerFeePercent = cfg.customerFeePercent;
+        }
+
+        const isCrypto = (SUPPORTED_ASSETS as readonly string[]).includes(currency);
+        const configuredDefaultNetwork =
+          typeof cfg.defaultNetwork === "string" && cfg.defaultNetwork.trim() !== ""
+            ? cfg.defaultNetwork.trim().toUpperCase()
+            : "";
+        const requestedNetwork =
+          body.network !== undefined && body.network !== null
+            ? String(body.network).trim().toUpperCase()
+            : "";
+
+        let network: string | undefined;
+        if (!isCrypto) {
+          network = undefined;
+        } else if (!caller.isAdmin) {
+          if (configuredDefaultNetwork) {
+            if (requestedNetwork !== "" && requestedNetwork !== configuredDefaultNetwork) {
+              return respondProblem(
+                ctx,
+                403,
+                "forbidden_network",
+                "Network does not match configured defaultNetwork.",
+              );
+            }
+            network = configuredDefaultNetwork;
+          } else {
+            network = requestedNetwork || undefined;
+          }
+        } else {
+          network = requestedNetwork || configuredDefaultNetwork || undefined;
+        }
+
+        const rawExternalOrderId = body.externalOrderId ?? body.external_order_id;
+        const providedExternalOrderId =
+          typeof rawExternalOrderId === "string" && rawExternalOrderId.trim() !== ""
+            ? rawExternalOrderId.trim()
+            : "";
+        const externalOrderId = caller.isAdmin
+          ? (providedExternalOrderId || generateExternalOrderId()).slice(
+              0,
+              MAX_EXTERNAL_ORDER_ID_LENGTH,
+            )
+          : scopeUserExternalOrderId(caller.userId, providedExternalOrderId);
+
+        const input: CreateInvoiceInput = {
+          projectId,
+          amount,
+          currency,
+          externalOrderId,
+          network,
+          clientId,
+          customerFeePercent,
+          products: validatedProducts.products,
+        };
+
+        const invoice = await service.createInvoice(input);
         return respondJson(ctx, 201, invoice);
       } catch (error) {
         return mapPaymosError(ctx, strapi, error);
@@ -487,6 +644,16 @@ export function createPaymosController({ strapi }: { strapi: StrapiInstance }): 
     },
 
     async getInvoice(ctx: StrapiRequestContext): Promise<unknown> {
+      const caller = resolveCallerIdentity(ctx);
+      if (!caller.authenticated) {
+        return respondProblem(
+          ctx,
+          401,
+          "authentication_required",
+          "Authentication is required to access invoices.",
+        );
+      }
+
       const invoiceId = typeof ctx.params?.id === "string" ? ctx.params.id.trim() : "";
       if (!invoiceId) {
         return respondProblem(
@@ -506,7 +673,26 @@ export function createPaymosController({ strapi }: { strapi: StrapiInstance }): 
       }
 
       try {
-        const invoice = await getService().getInvoice(invoiceId);
+        const service = getService();
+        const cfg = service.getConfig();
+        const invoice = await service.getInvoice(invoiceId);
+
+        const invoiceOwner =
+          typeof invoice.order?.client_id === "string" ? invoice.order.client_id.trim() : "";
+
+        if (
+          !caller.isAdmin &&
+          cfg.allowCrossUserInvoiceAccess !== true &&
+          invoiceOwner !== caller.userId
+        ) {
+          return respondProblem(
+            ctx,
+            403,
+            "forbidden_invoice_access",
+            "You do not have permission to access this invoice.",
+          );
+        }
+
         return respondJson(ctx, 200, invoice);
       } catch (error) {
         return mapPaymosError(ctx, strapi, error);
